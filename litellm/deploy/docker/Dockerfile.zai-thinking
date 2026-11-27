@@ -1,5 +1,8 @@
-# Custom patches on upstream v1.110.2, including the OpenCode session fallback.
-FROM ghcr.io/berriai/litellm-database:v1.110.2@sha256:3b239acc68e601c436e5feeec7ca0f01a41cd5dffe50975142b7fa7155c1b2ff
+# Custom patches on upstream v1.111.0, including the OpenCode session fallback.
+FROM ghcr.io/berriai/litellm:v1.111.0@sha256:ce00096d012719d58c52cecfa373f7c6256dd1b0ff08f6fa607e10e9628f1f46
+
+# The release image runs as 65532:65532, so the venv install and the file patches need root.
+USER root
 
 RUN /app/.venv/bin/python -m ensurepip \
     && /app/.venv/bin/python -m pip install --no-cache-dir socksio==1.0.0 aiohttp-socks==0.12.0
@@ -40,7 +43,9 @@ COPY litellm/google_genai/main.py /app/.venv/lib/python3.13/site-packages/litell
 COPY litellm/google_genai/adapters/handler.py /app/.venv/lib/python3.13/site-packages/litellm/google_genai/adapters/handler.py
 COPY litellm/types/google_genai/adapters.py /app/.venv/lib/python3.13/site-packages/litellm/types/google_genai/adapters.py
 
-LABEL org.opencontainers.image.title="litellm-database (zai/glm thinking patch)"
-LABEL org.opencontainers.image.description="Fork of berriai/litellm v1.110.2 with custom ZAI, client header, image, and Responses API fixes"
+USER 65532:65532
+
+LABEL org.opencontainers.image.title="litellm (zai/glm thinking patch)"
+LABEL org.opencontainers.image.description="Fork of berriai/litellm v1.111.0 with custom ZAI, client header, image, and Responses API fixes"
 LABEL org.opencontainers.image.source="https://github.com/hao3039032/litellm/tree/lw-litellm-staging"
-LABEL org.opencontainers.image.base.name="ghcr.io/berriai/litellm-database:v1.110.2"
+LABEL org.opencontainers.image.base.name="ghcr.io/berriai/litellm:v1.111.0"

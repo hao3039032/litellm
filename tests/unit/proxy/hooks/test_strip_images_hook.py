@@ -6,7 +6,7 @@ from typing import Final
 
 import pytest
 
-_MODULE_PATH: Final = Path(__file__).resolve().parents[4] / "docker" / "strip_images.py"
+_MODULE_PATH: Final = Path(__file__).resolve().parents[4] / "litellm" / "deploy" / "docker" / "strip_images.py"
 _PLACEHOLDER_MARKER: Final = "does not support image input"
 
 

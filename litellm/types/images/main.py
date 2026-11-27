@@ -18,8 +18,8 @@ class ImageEditOptionalRequestParams(TypedDict, total=False):
     mask: str | None
     markup: ReadOnly[FileTypes | Sequence[FileTypes] | None]
     n: int | None
-    output_compression: int | None
-    output_format: Literal["png", "jpeg", "webp"] | None
+    output_compression: ReadOnly[int | None]
+    output_format: ReadOnly[Literal["png", "jpeg", "webp"] | None]
     quality: Literal["high", "medium", "low", "standard", "auto"] | None
     response_format: Literal["url", "b64_json"] | None
     size: str | None

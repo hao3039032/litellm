@@ -764,7 +764,9 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 )
 
             if headers:
-                prepared_headers: Final = inference_params.get("extra_headers")
+                prepared_headers: Final = (  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # inference_params is the untyped optional_params copy
+                    inference_params.get("extra_headers")
+                )
                 inference_params["extra_headers"] = {
                     **(prepared_headers if isinstance(prepared_headers, dict) else {}),
                     **headers,

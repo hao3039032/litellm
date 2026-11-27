@@ -802,8 +802,8 @@ class ResponsesAPIRequestUtils:
         after_stripped_reasoning = False  # rebind-ok: toggled per reasoning group
         for item in items:
             if _is_object_dict(item) and item.get("type") == "reasoning":
-                reasoning: Final = ResponsesAPIRequestUtils._encrypted_reasoning_item(item)
-                kept: Final[object] = (
+                reasoning = ResponsesAPIRequestUtils._encrypted_reasoning_item(item)
+                kept: object = (
                     ResponsesAPIRequestUtils.readable_reasoning(reasoning)
                     if reasoning is not None and (should_strip is None or should_strip(reasoning))
                     else item

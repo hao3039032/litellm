@@ -6363,13 +6363,9 @@ def add_provider_specific_params_to_optional_params(
         if _should_drop_param(k="extra_body", additional_drop_params=additional_drop_params) is False:
             extra_body: Final = dict(passed_params.pop("extra_body", None) or {})
             withheld_params: Final = frozenset[str]() if custom_llm_provider == "litellm_proxy" else LITELLM_ONLY_PARAMS
+            excluded: Final = frozenset(openai_params) | {"extra_headers"} | withheld_params
             for k in passed_params:
-                if (
-                    k not in openai_params
-                    and k != "extra_headers"
-                    and k not in withheld_params
-                    and passed_params[k] is not None
-                ):
+                if k not in excluded and passed_params[k] is not None:
                     extra_body[k] = passed_params[k]
             if not isinstance(optional_params.get("extra_body"), dict):
                 optional_params["extra_body"] = {}

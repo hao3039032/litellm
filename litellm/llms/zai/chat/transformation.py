@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 from typing_extensions import TypeIs  # noqa: TID251  # TypeIs reaches typing only on 3.13
@@ -33,7 +33,7 @@ def _exceeds_output_limit(model: str, max_tokens: object) -> bool:
 
 
 def _web_search_tool(web_search_options: object) -> Mapping[str, object]:
-    options: Final = web_search_options if _is_json_object(web_search_options) else {}
+    options: Final[Mapping[str, object]] = web_search_options if _is_json_object(web_search_options) else {}
     native_options: Final = {
         key: value
         for key in ("search_query", "search_engine")
@@ -132,10 +132,10 @@ class ZAIChatConfig(OpenAIGPTConfig):
             param: _reasoning_value(value) for param, value in sent.items() if param in REASONING_PARAMS
         }
         current_extra_body: Final = optional_params.get("extra_body")
-        extra_body: Final = current_extra_body if _is_json_object(current_extra_body) else {}
+        extra_body: Final[Mapping[str, object]] = current_extra_body if _is_json_object(current_extra_body) else {}
         current_tools: Final = optional_params.get("tools")
         sent_tools: Final = sent.get("tools")
-        caller_tools: Final = (
+        caller_tools: Final[Sequence[object]] = (  # pyright: ignore[reportUnknownVariableType]  # sent_tools comes from the untyped non_default_params dict
             current_tools if isinstance(current_tools, list) else sent_tools if isinstance(sent_tools, list) else []
         )
         passthrough_params: Final = TOKEN_LIMIT_PARAMS | REASONING_PARAMS | frozenset({"web_search_options"})

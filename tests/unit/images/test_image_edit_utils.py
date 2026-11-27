@@ -182,7 +182,7 @@ class TestImageEditRequestUtilsDropParams:
         assert result["size"] == "1024x1024"
         assert result["quality"] == "high"
 
-    def test_openai_edit_keeps_output_format_and_compression(self):
+    def test_openai_edit_keeps_output_format_and_compression(self, monkeypatch: pytest.MonkeyPatch):
         """
         Regression test: output_format/output_compression are part of the
         OpenAI images/edits API but were missing from both the
@@ -193,7 +193,7 @@ class TestImageEditRequestUtilsDropParams:
             OpenAIImageEditConfig,
         )
 
-        litellm.drop_params = False
+        monkeypatch.setattr(litellm, "drop_params", False)
         requested: dict = {
             "background": "transparent",
             "input_fidelity": "high",

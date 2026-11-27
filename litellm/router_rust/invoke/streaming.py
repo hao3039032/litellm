@@ -1480,16 +1480,18 @@ def _responses_stream_holds_event(item: object, held_event_count: int) -> bool:
     return getattr(item, "type", None) in PRE_OUTPUT_LIFECYCLE_EVENT_TYPES
 
 
+def _payload_type(payload: object) -> object:
+    if isinstance(payload, dict):
+        return payload.get("type")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # isinstance leaves the dict's type arguments unknown
+    return getattr(payload, "type", None)
+
+
 def _is_responses_non_text_output_event(event: object) -> bool:
     match getattr(event, "type", None):
         case "response.output_item.added" | "response.output_item.done":
-            item: Final[object] = getattr(event, "item", None)
-            item_type: Final[object] = item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
-            return item_type != "message"
+            return _payload_type(getattr(event, "item", None)) != "message"
         case "response.content_part.added" | "response.content_part.done":
-            part: Final[object] = getattr(event, "part", None)
-            part_type: Final[object] = part.get("type") if isinstance(part, dict) else getattr(part, "type", None)
-            return part_type != "output_text"
+            return _payload_type(getattr(event, "part", None)) != "output_text"
         case (
             "response.created"
             | "response.queued"

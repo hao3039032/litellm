@@ -26,7 +26,7 @@ GLOBAL_PASS_THROUGH_SUCCESS_HANDLER_OBJ: Final = PassThroughEndpointLogging()
 def _run_sync_logging_coroutine(coroutine: Coroutine[object, None, None]) -> None:
     try:
         asyncio.run(coroutine)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # stream logging is best-effort and must never break the caller's stream
         coroutine.close()
         verbose_logger.error("Google GenAI sync streaming logging failed: %s", e)
 
@@ -34,7 +34,7 @@ def _run_sync_logging_coroutine(coroutine: Coroutine[object, None, None]) -> Non
 def _enqueue_sync_logging_coroutine(coroutine: Coroutine[object, None, None]) -> None:
     try:
         GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(async_coroutine=coroutine)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # stream logging is best-effort and must never break the caller's stream
         coroutine.close()
         verbose_logger.error("Google GenAI sync streaming logging enqueue failed: %s", e)
 
@@ -115,7 +115,7 @@ class BaseGoogleGenAIGenerateContentStreamingIterator:
             PassThroughStreamingHandler,
         )
 
-        end_time: Final = datetime.now()
+        end_time: Final = datetime.now()  # noqa: DTZ005  # naive to match the logging pipeline's start_time
         logging_coroutine: Final = PassThroughStreamingHandler.route_streaming_logging_to_handler(
             litellm_logging_obj=self.litellm_logging_obj,
             passthrough_success_handler_obj=GLOBAL_PASS_THROUGH_SUCCESS_HANDLER_OBJ,
@@ -196,7 +196,8 @@ class GoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateContent
         try:
             chunk: Final = _next_google_genai_sse_chunk(self.stream_iterator)
             if self.litellm_logging_obj.completion_start_time is None:
-                self.litellm_logging_obj.update_completion_start_time(completion_start_time=datetime.now())
+                completion_start_time: Final = datetime.now()  # noqa: DTZ005  # naive to match the logging pipeline's start_time
+                self.litellm_logging_obj.update_completion_start_time(completion_start_time=completion_start_time)
             self.collected_chunks.append(chunk)
             return chunk
         except StopIteration:

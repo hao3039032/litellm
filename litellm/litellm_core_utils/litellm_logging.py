@@ -2820,10 +2820,11 @@ class Logging(LiteLLMLoggingBaseClass):
                     completion_response.get("usageMetadata"), self.model_call_details.get("custom_llm_provider")
                 ),
             )
-            return transformed
         except Exception as e:  # noqa: BLE001 - cost normalization must never break the response path
             verbose_logger.debug("generate_content response cost normalization failed: %s", e)
             return None
+        else:
+            return transformed
 
     async def _response_cost_calculator_async(
         self,

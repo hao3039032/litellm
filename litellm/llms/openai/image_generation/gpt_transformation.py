@@ -52,7 +52,7 @@ class GPTImageGenerationConfig(BaseImageGenerationConfig):
         drop_params: bool,
     ) -> dict:
         supported_params: Final = self.get_supported_openai_params(model)
-        extra_body: Final[Mapping[str, object]] = {
+        extra_body: Final[Mapping[str, object]] = {  # pyright: ignore[reportUnknownVariableType]  # non_default_params is the untyped request dict
             k: non_default_params[k] for k in _GPT_IMAGE_EXTRA_BODY_PARAMS if k in non_default_params
         }
         for k in non_default_params:

@@ -127,11 +127,7 @@ class OpenAIImageEditConfig(BaseImageEditConfig):
         _image_list: Final = request_dict.get("image")
         _mask = request_dict.get("mask")
         _markup: Final[FileTypes | Sequence[FileTypes] | None] = request.get("markup")
-        data_without_files: Final[
-            dict[str, object]
-        ] = {  # mutable-ok: base config contract returns tuple[dict, ...]; the annotation narrows the cast(dict) Unknown
-            k: v for k, v in request_dict.items() if k not in ["image", "mask", "markup"]
-        }
+        data_without_files: Final = {k: v for k, v in request_dict.items() if k not in ["image", "mask", "markup"]}
         files_list: Final[list[tuple[str, Any]]] = []
 
         # Handle image parameter
@@ -158,7 +154,9 @@ class OpenAIImageEditConfig(BaseImageEditConfig):
                 else:
                     files_list.append(("mask", ("mask.png", _mask, mask_content_type)))
 
-        _markup_file: Final = (_markup[0] if _markup else None) if isinstance(_markup, list) else _markup
+        _markup_file: Final = (  # pyright: ignore[reportUnknownVariableType]  # FileTypes carries PathLike[Unknown]
+            next(iter(_markup), None) if isinstance(_markup, list) else _markup
+        )
         if _markup_file is not None:
             markup_content_type: Final[str] = ImageEditRequestUtils.get_image_content_type(_markup_file)
             if isinstance(_markup_file, BufferedReader):

@@ -4853,7 +4853,14 @@ def _add_otel_traceparent_to_data(data: dict, request: Request):
                     _exra_headers["traceparent"] = request.headers["traceparent"]
 
 
-def _add_client_user_agent_to_request(data: dict, request: Request) -> None:
+def _has_user_agent_header(extra_headers: Mapping[object, object]) -> bool:
+    return any(isinstance(header, str) and header.lower() == "user-agent" for header in extra_headers)
+
+
+def _add_client_user_agent_to_request(
+    data: dict[str, object],  # mutable-ok: rewritten in place like _add_otel_traceparent_to_data
+    request: Request,
+) -> None:
     """Forward the inbound client User-Agent upstream when the env flag is on.
 
     No-op when ``LITELLM_USER_AGENT`` is set (explicit static override wins) or
@@ -4864,13 +4871,14 @@ def _add_client_user_agent_to_request(data: dict, request: Request) -> None:
         return
     if os.getenv("LITELLM_USER_AGENT") is not None:
         return
-    if request is None or not getattr(request, "headers", None):
+    if "user-agent" not in request.headers:
         return
-    client_ua: Final = request.headers.get("user-agent")
+    client_ua: Final = request.headers["user-agent"]
     if not client_ua:
         return
-    if data.get("extra_headers") is None:
-        data["extra_headers"] = {}  # rebind-ok: request data is the pre-call pipeline's out-param
-    _extra_headers: Final = data["extra_headers"]
-    if not any(header.lower() == "user-agent" for header in _extra_headers):
-        _extra_headers["User-Agent"] = client_ua
+    extra_headers: Final[object] = data.get("extra_headers")
+    if not isinstance(extra_headers, dict):
+        data["extra_headers"] = {"User-Agent": client_ua}  # rebind-ok: the pre-call pipeline's out-param
+        return
+    if not _has_user_agent_header(extra_headers):  # pyright: ignore[reportUnknownArgumentType]  # isinstance leaves the dict's type arguments unknown
+        extra_headers["User-Agent"] = client_ua

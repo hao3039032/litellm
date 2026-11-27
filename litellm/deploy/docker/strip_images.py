@@ -1,4 +1,5 @@
 import os
+from collections.abc import Sequence
 from typing import Final
 
 from litellm.caching.caching import DualCache
@@ -28,24 +29,29 @@ def _image_placeholder(model: str) -> str:
     )
 
 
-def _replace_image_blocks(blocks: list, model: str) -> list:
+def _replace_image_block(block: object, placeholder: str) -> object:
+    if not isinstance(block, dict):
+        return block
+    if block.get("type") in _IMAGE_BLOCK_TYPES:
+        return {"type": "text", "text": placeholder}
+    if block.get("type") == "tool_result" and isinstance(block.get("content"), list):
+        return {**block, "content": _replace_image_blocks(block["content"], placeholder)}
+    return block
+
+
+def _replace_image_blocks(blocks: Sequence[object], placeholder: str) -> Sequence[object]:
+    return [_replace_image_block(block, placeholder) for block in blocks]
+
+
+def _stripped_message(message: object, placeholder: str) -> object:
+    if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+        return message
+    return {**message, "content": _replace_image_blocks(message["content"], placeholder)}
+
+
+def _strip_images_from_messages(messages: Sequence[object], model: str) -> Sequence[object]:
     placeholder: Final = _image_placeholder(model)
-    rebuilt: list = []
-    for block in blocks:
-        if isinstance(block, dict) and block.get("type") in _IMAGE_BLOCK_TYPES:
-            rebuilt.append({"type": "text", "text": placeholder})
-        elif isinstance(block, dict) and block.get("type") == "tool_result" and isinstance(block.get("content"), list):
-            rebuilt.append({**block, "content": _replace_image_blocks(block["content"], model)})
-        else:
-            rebuilt.append(block)
-    return rebuilt
-
-
-def _strip_images_from_messages(messages: list, model: str) -> list:
-    for message in messages:
-        if isinstance(message, dict) and isinstance(message.get("content"), list):
-            message["content"] = _replace_image_blocks(message["content"], model)
-    return messages
+    return [_stripped_message(message, placeholder) for message in messages]
 
 
 class StripImagesHandler(CustomLogger):
@@ -53,16 +59,14 @@ class StripImagesHandler(CustomLogger):
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: DualCache,
-        data: dict,
+        data: dict,  # mutable-ok: CustomLogger.async_pre_call_hook's contract, the proxy passes the request body as a plain dict
         call_type: CallTypesLiteral,
-    ) -> "Exception | str | dict | None":
+    ) -> "Exception | str | dict | None":  # mutable-ok: the base class return contract
         model: Final = data.get("model") or ""
-        if not _should_strip_images(model):
-            return data
         messages: Final = data.get("messages")
-        if isinstance(messages, list):
-            _strip_images_from_messages(messages, model)
-        return data
+        if not _should_strip_images(model) or not isinstance(messages, list):
+            return data
+        return {**data, "messages": _strip_images_from_messages(messages, model)}
 
 
 proxy_handler_instance: Final = StripImagesHandler()

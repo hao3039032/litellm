@@ -154,12 +154,19 @@ class OpenAIImageEditConfig(BaseImageEditConfig):
                 else:
                     files_list.append(("mask", ("mask.png", _mask, mask_content_type)))
 
+        markup_is_file_tuple: Final = (
+            isinstance(_markup, tuple) and len(_markup) >= 2 and (_markup[0] is None or isinstance(_markup[0], str))
+        )
         _markup_file: Final = (  # pyright: ignore[reportUnknownVariableType]  # FileTypes carries PathLike[Unknown]
-            next(iter(_markup), None) if isinstance(_markup, list) else _markup
+            next(iter(_markup), None)
+            if isinstance(_markup, Sequence) and not isinstance(_markup, (str, bytes)) and not markup_is_file_tuple
+            else _markup
         )
         if _markup_file is not None:
             markup_content_type: Final[str] = ImageEditRequestUtils.get_image_content_type(_markup_file)
-            if isinstance(_markup_file, BufferedReader):
+            if isinstance(_markup_file, tuple):
+                files_list.append(("markup", _markup_file))
+            elif isinstance(_markup_file, BufferedReader):
                 files_list.append(("markup", (_markup_file.name, _markup_file, markup_content_type)))
             else:
                 files_list.append(("markup", ("markup.png", _markup_file, markup_content_type)))

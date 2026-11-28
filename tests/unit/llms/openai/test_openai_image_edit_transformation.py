@@ -1,11 +1,14 @@
+from collections.abc import Sequence
 from io import BufferedReader, BytesIO
-from typing import Dict
+from typing import Dict, Final
 
+import httpx
 import pytest
 
 from litellm import image_edit
 from litellm.images.utils import ImageEditRequestUtils
 from litellm.llms.openai.image_edit.transformation import OpenAIImageEditConfig
+from litellm.types.llms.openai import FileTypes
 from litellm.types.router import GenericLiteLLMParams
 
 
@@ -338,6 +341,35 @@ def test_transform_image_edit_request_sends_markup_as_file_part(
     assert "markup" not in data
     markup_parts = [f for f in files if f[0] == "markup"]
     assert markup_parts == [("markup", ("markup.png", markup, "image/png"))]
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        b"markup-payload",
+        [b"markup-payload"],
+        (b"markup-payload", b"unused-payload"),
+        ("overlay.png", b"markup-payload", "image/png"),
+        [("overlay.png", b"markup-payload", "image/png")],
+    ],
+)
+def test_markup_file_and_sequence_inputs_encode_as_multipart(
+    image_edit_config: OpenAIImageEditConfig,
+    markup: FileTypes | Sequence[FileTypes],
+) -> None:
+    data, files = image_edit_config.transform_image_edit_request(
+        model="gpt-image-2.6",
+        prompt="add a hat",
+        image=b"image-payload",
+        image_edit_optional_request_params={"markup": markup},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+    request: Final = httpx.Request("POST", "https://example.test/images/edits", data=data, files=files)
+    body: Final = request.read()
+    assert body.count(b'name="markup"; filename=') == 1
+    assert b"\r\n\r\nmarkup-payload\r\n" in body
+    assert b"unused-payload" not in body
 
 
 def test_markup_passes_through_optional_param_filter():

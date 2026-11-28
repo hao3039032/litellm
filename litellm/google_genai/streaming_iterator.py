@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Coroutine
+from contextlib import closing
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
@@ -25,7 +26,17 @@ GLOBAL_PASS_THROUGH_SUCCESS_HANDLER_OBJ: Final = PassThroughEndpointLogging()
 
 def _run_sync_logging_coroutine(coroutine: Coroutine[object, None, None]) -> None:
     try:
-        asyncio.run(coroutine)
+        with closing(asyncio.new_event_loop()) as loop:
+            try:
+                loop.run_until_complete(coroutine)
+            finally:
+                pending: Final = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.run_until_complete(loop.shutdown_default_executor())
     except Exception as e:  # noqa: BLE001  # stream logging is best-effort and must never break the caller's stream
         coroutine.close()
         verbose_logger.error("Google GenAI sync streaming logging failed: %s", e)

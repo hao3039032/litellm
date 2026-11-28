@@ -6,6 +6,7 @@ Regression tests for https://github.com/BerriAI/litellm/issues/36493
 """
 
 import io
+from typing import Final
 
 import httpx
 import pytest
@@ -14,6 +15,50 @@ import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nfakepng"
+
+
+def _check_positional_edit_request(request: httpx.Request) -> httpx.Response:
+    fields: Final = _multipart_text_fields(request.headers["content-type"], request.content)
+    assert fields["n"] == "2"
+    assert fields["quality"] == "high"
+    assert _multipart_file_parts(request.headers["content-type"], request.content)["markup"] == PNG_BYTES
+    return httpx.Response(200, json={"created": 1712697600, "data": [{"b64_json": "aW1n"}]})
+
+
+def test_image_edit_preserves_positional_arguments_with_markup() -> None:
+    with httpx.Client(transport=httpx.MockTransport(_check_positional_edit_request)) as transport:
+        response: Final = litellm.image_edit(
+            PNG_BYTES,
+            "add a hat",
+            "openai/gpt-image-2.6",
+            None,
+            2,
+            "high",
+            markup=PNG_BYTES,
+            api_key="sk-test",
+            custom_llm_provider="openai",
+            client=HTTPHandler(client=transport),
+        )
+    assert response.data
+
+
+@pytest.mark.asyncio
+async def test_aimage_edit_sends_markup_with_generation_options() -> None:
+    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(_check_positional_edit_request))
+    try:
+        response: Final = await litellm.aimage_edit(
+            image=PNG_BYTES,
+            model="openai/gpt-image-2.6",
+            prompt="add a hat",
+            n=2,
+            quality="high",
+            markup=PNG_BYTES,
+            api_key="sk-test",
+            client=client,
+        )
+    finally:
+        await client.close()
+    assert response.data
 
 
 def _capture_image_edit_request(captured):

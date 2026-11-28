@@ -75,7 +75,7 @@ dockerfiles:
     paths:
       - litellm/rust/crates/gateway/Dockerfile
   - reason: >-
-      Fork-only patch image layered on the published litellm-database release image. It is built and
+      Fork-only patch image layered on the published litellm release image. It is built and
       deployed by hand from a local context, and every runtime file it copies is covered by unit tests
     paths:
       - litellm/deploy/docker/Dockerfile.zai-thinking

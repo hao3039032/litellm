@@ -234,6 +234,28 @@ def _exhausted_stream_response() -> httpx.Response:
     return _sse_response(_gemini_event("Hel") + _gemini_event("lo", "STOP"))
 
 
+def test_sync_stream_logging_preserves_the_callers_event_loop() -> None:
+    loop: Final = asyncio.new_event_loop()
+    recorder: Final = _SuccessRecorder()
+    iterator: Final = GoogleGenAIGenerateContentStreamingIterator(
+        response=_exhausted_stream_response(),
+        model="gemini-4-hydrogen",
+        logging_obj=_logging_obj(recorder=recorder),
+        generate_content_provider_config=MagicMock(),
+        litellm_metadata={},
+        custom_llm_provider="gemini",
+    )
+    asyncio.set_event_loop(loop)
+    try:
+        assert len(tuple(iterator)) == 2
+        assert recorder.logged
+        assert asyncio.get_event_loop() is loop
+        assert not loop.is_closed()
+    finally:
+        asyncio.set_event_loop(None)
+        loop.close()
+
+
 def test_sync_iterator_skips_logging_when_streaming_logging_is_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "disable_streaming_logging", True)
     recorder: Final = _SuccessRecorder()
@@ -277,14 +299,12 @@ async def test_async_iterator_skips_logging_when_streaming_logging_is_disabled(
 
 def test_sync_stream_logging_run_failure_closes_the_coroutine_and_keeps_the_stream(
     monkeypatch: pytest.MonkeyPatch,
+    recwarn: pytest.WarningsRecorder,
 ) -> None:
-    captured: Final[list[object]] = []  # mutable-ok: test probe captures the logging coroutine
-
-    def failing_run(coroutine: object) -> None:
-        captured.append(coroutine)
+    def failing_loop_factory() -> asyncio.AbstractEventLoop:
         raise RuntimeError("no event loop available")
 
-    monkeypatch.setattr(asyncio, "run", failing_run)
+    monkeypatch.setattr(asyncio, "new_event_loop", failing_loop_factory)
     recorder: Final = _SuccessRecorder()
     iterator: Final = GoogleGenAIGenerateContentStreamingIterator(
         response=_exhausted_stream_response(),
@@ -299,13 +319,9 @@ def test_sync_stream_logging_run_failure_closes_the_coroutine_and_keeps_the_stre
 
     assert b"".join(chunks) == (_gemini_event("Hel") + _gemini_event("lo", "STOP")).encode()
     assert recorder.logged == []
-    assert len(captured) == 1
-    closed_coroutine: Final = captured[0]
-    assert inspect.iscoroutine(closed_coroutine)
-    assert inspect.getcoroutinestate(closed_coroutine) == inspect.CORO_CLOSED
     with pytest.raises(StopIteration):
         next(iterator)
-    assert len(captured) == 1
+    assert not any(issubclass(warning.category, RuntimeWarning) for warning in recwarn)
 
 
 @pytest.mark.asyncio

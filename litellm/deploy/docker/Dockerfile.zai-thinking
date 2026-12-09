@@ -41,6 +41,7 @@ COPY litellm/llms/openai/openai.py /app/.venv/lib/python3.13/site-packages/litel
 COPY litellm/google_genai/main.py /app/.venv/lib/python3.13/site-packages/litellm/google_genai/main.py
 COPY litellm/google_genai/adapters/handler.py /app/.venv/lib/python3.13/site-packages/litellm/google_genai/adapters/handler.py
 COPY litellm/types/google_genai/adapters.py /app/.venv/lib/python3.13/site-packages/litellm/types/google_genai/adapters.py
+COPY litellm/llms/gemini/interactions/transformation.py /app/.venv/lib/python3.13/site-packages/litellm/llms/gemini/interactions/transformation.py
 
 USER 65532:65532
 

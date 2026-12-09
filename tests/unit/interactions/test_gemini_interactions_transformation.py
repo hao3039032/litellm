@@ -5,7 +5,7 @@ Covers:
 - validate_environment: x-goog-api-key header, Api-Revision header
 - get_complete_url: API key excluded from URL
 - get/delete/cancel interaction request URLs
-- transform_request: response_mime_type coalescing, image_config migration
+- transform_request: response_mime_type coalescing, image_config field placement
 """
 
 from unittest.mock import MagicMock, patch
@@ -640,3 +640,209 @@ class TestTransformRequestSchemaCoalescing:
                 litellm_params=GenericLiteLLMParams(),
                 headers={},
             )
+
+
+class TestImageConfigFieldPlacement:
+    """Only the legacy image_config fields move to response_format; the rest must stay in place."""
+
+    @pytest.mark.parametrize("pixel_size", ["1024x1024", "1280X720", "512x512", " 1024x1024 "])
+    def test_custom_pixel_image_size_stays_in_generation_config(self, config, pixel_size):
+        body = config.transform_request(
+            model="gemini/gemini-nano-banana-3",
+            agent=None,
+            input="draw a sunset",
+            optional_params={"generation_config": {"image_config": {"image_size": pixel_size}}},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert body["generation_config"] == {"image_config": {"image_size": pixel_size}}
+        assert "response_format" not in body
+
+    def test_custom_pixel_image_size_leaves_response_format_untouched(self, config):
+        response_format = {"type": "image", "mime_type": "image/png"}
+
+        body = config.transform_request(
+            model="gemini/gemini-nano-banana-3",
+            agent=None,
+            input="draw a sunset at a custom size",
+            optional_params={
+                "response_format": response_format,
+                "generation_config": {"image_config": {"image_size": "1280x720"}},
+            },
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert body["response_format"] == {"type": "image", "mime_type": "image/png"}
+        assert response_format == {"type": "image", "mime_type": "image/png"}
+        assert body["generation_config"] == {"image_config": {"image_size": "1280x720"}}
+
+    def test_task_keeps_response_format_a_single_object(self, config):
+        response_format = {"type": "image", "aspect_ratio": "1:1", "image_size": "2K"}
+
+        body = config.transform_request(
+            model="gemini/gemini-nano-banana-3",
+            agent=None,
+            input="layer this svg",
+            optional_params={
+                "response_format": response_format,
+                "generation_config": {
+                    "thinking_level": "minimal",
+                    "image_config": {"task": "svg_layering"},
+                },
+            },
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert body["generation_config"] == {
+            "thinking_level": "minimal",
+            "image_config": {"task": "svg_layering"},
+        }
+        assert body["response_format"] == {"type": "image", "aspect_ratio": "1:1", "image_size": "2K"}
+        assert response_format == {"type": "image", "aspect_ratio": "1:1", "image_size": "2K"}
+
+    def test_task_upscale_keeps_response_format_image_size(self, config):
+        body = config.transform_request(
+            model="gemini/gemini-nano-banana-3",
+            agent=None,
+            input="upscale this image",
+            optional_params={
+                "response_format": {"type": "image", "image_size": "4K"},
+                "generation_config": {"image_config": {"task": "upscale"}},
+            },
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert body["generation_config"] == {"image_config": {"task": "upscale"}}
+        assert body["response_format"] == {"type": "image", "image_size": "4K"}
+
+    def test_person_controls_stay_in_generation_config(self, config):
+        image_config = {"person_generation": "allow_adult", "prominent_people": "block"}
+
+        body = config.transform_request(
+            model="gemini/gemini-nano-banana-3",
+            agent=None,
+            input="draw a portrait",
+            optional_params={"generation_config": {"image_config": image_config}},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert body["generation_config"] == {
+            "image_config": {"person_generation": "allow_adult", "prominent_people": "block"}
+        }
+        assert image_config == {"person_generation": "allow_adult", "prominent_people": "block"}
+        assert "response_format" not in body
+
+    def test_empty_image_config_preserves_legacy_image_response_format(self, config):
+        body = config.transform_request(
+            model="gemini/gemini-nano-banana-3",
+            agent=None,
+            input="draw a sunset",
+            optional_params={"generation_config": {"image_config": {}}},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert "generation_config" not in body
+        assert body["response_format"] == {"type": "image"}
+
+    def test_empty_image_config_appends_to_existing_text_and_list_response_formats(self, config):
+        text_rf = {"type": "text", "mime_type": "application/json"}
+        body_from_dict = config.transform_request(
+            model="gemini/gemini-nano-banana-3",
+            agent=None,
+            input="draw and describe",
+            optional_params={
+                "response_format": text_rf,
+                "generation_config": {"image_config": {}},
+            },
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        assert body_from_dict["response_format"] == [
+            {"type": "text", "mime_type": "application/json"},
+            {"type": "image"},
+        ]
+
+        list_rf = [{"type": "text", "mime_type": "text/plain"}]
+        body_from_list = config.transform_request(
+            model="gemini/gemini-nano-banana-3",
+            agent=None,
+            input="draw and describe",
+            optional_params={
+                "response_format": list_rf,
+                "generation_config": {"image_config": {}},
+            },
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        assert body_from_list["response_format"] == [
+            {"type": "text", "mime_type": "text/plain"},
+            {"type": "image"},
+        ]
+
+    @pytest.mark.parametrize(
+        "generation_config, expected_generation_config",
+        [
+            ({}, None),
+            ({"image_config": None}, None),
+            ({"temperature": 0.7, "image_config": None}, {"temperature": 0.7}),
+        ],
+    )
+    def test_empty_or_null_image_config_cleanup_matches_legacy_behavior(
+        self, config, generation_config, expected_generation_config
+    ):
+        body = config.transform_request(
+            model="gemini/gemini-nano-banana-3",
+            agent=None,
+            input="hello",
+            optional_params={"generation_config": generation_config},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert "response_format" not in body
+        if expected_generation_config is None:
+            assert "generation_config" not in body
+        else:
+            assert body["generation_config"] == expected_generation_config
+
+    @pytest.mark.parametrize(
+        "image_config, migrated, kept",
+        [
+            (
+                {"aspect_ratio": "16:9", "task": "svg_layering"},
+                {"aspect_ratio": "16:9"},
+                {"task": "svg_layering"},
+            ),
+            (
+                {"aspect_ratio": "16:9", "image_size": "1024x1024"},
+                {"aspect_ratio": "16:9"},
+                {"image_size": "1024x1024"},
+            ),
+            (
+                {"aspect_ratio": "16:9", "image_size": "2K"},
+                {"aspect_ratio": "16:9", "image_size": "2K"},
+                {},
+            ),
+        ],
+    )
+    def test_legacy_and_new_fields_land_separately(self, config, image_config, migrated, kept):
+        body = config.transform_request(
+            model="gemini/gemini-nano-banana-3",
+            agent=None,
+            input="draw a wide scene",
+            optional_params={"generation_config": {"image_config": image_config}},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert body["response_format"] == {"type": "image", **migrated}
+        if kept:
+            assert body["generation_config"] == {"image_config": kept}
+        else:
+            assert "generation_config" not in body

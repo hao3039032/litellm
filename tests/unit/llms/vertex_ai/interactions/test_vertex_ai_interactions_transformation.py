@@ -341,3 +341,40 @@ def test_create_drops_a_caller_labels_header_only_while_the_setting_is_on(
     assert setting_off["x-vertex-ai-labels"] == caller_headers["x-vertex-ai-labels"]
     assert "x-vertex-ai-labels" not in setting_on
     assert setting_on["x-trace-id"] == "t-1"
+
+
+def test_vertex_transform_request_keeps_custom_pixel_size_and_splits_mixed_image_config(
+    config: VertexAIInteractionsConfig, litellm_params: GenericLiteLLMParams
+):
+    custom_body: Final = config.transform_request(
+        model="gemini-nano-banana-3",
+        agent=None,
+        input="draw a sunset",
+        optional_params={
+            "response_format": {"type": "image", "mime_type": "image/png"},
+            "generation_config": {"image_config": {"image_size": "1280x720"}},
+        },
+        litellm_params=litellm_params,
+        headers={},
+    )
+    assert custom_body["generation_config"] == {"image_config": {"image_size": "1280x720"}}
+    assert custom_body["response_format"] == {"type": "image", "mime_type": "image/png"}
+
+    mixed_body: Final = config.transform_request(
+        model="gemini-nano-banana-3",
+        agent=None,
+        input="layer this svg",
+        optional_params={
+            "generation_config": {
+                "thinking_level": "medium",
+                "image_config": {"aspect_ratio": "16:9", "task": "svg_layering"},
+            },
+        },
+        litellm_params=litellm_params,
+        headers={},
+    )
+    assert mixed_body["generation_config"] == {
+        "thinking_level": "medium",
+        "image_config": {"task": "svg_layering"},
+    }
+    assert mixed_body["response_format"] == {"type": "image", "aspect_ratio": "16:9"}

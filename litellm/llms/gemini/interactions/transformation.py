@@ -9,7 +9,8 @@ Per OpenAPI spec (https://ai.google.dev/static/api/interactions.openapi.json):
 Requests use Api-Revision 2026-05-20 (`steps` schema).
 """
 
-from collections.abc import Iterable
+import re
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias
 
 import httpx
@@ -20,6 +21,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     drops_unsupported_params,
     has_attributes,
+    only,
     process_response_headers,
     without,
 )
@@ -100,6 +102,56 @@ def _image_config_items(image_config: object) -> _ImageConfigItems:
     if has_attributes(image_config, _ImageConfigItems, "keys"):
         return image_config
     raise TypeError(f"'{type(image_config).__name__}' object is not a mapping")
+
+
+_PIXEL_IMAGE_SIZE: Final = re.compile(r"^\d+[xX]\d+$")
+
+
+def _migrates_into_response_format(key: str, value: object) -> bool:
+    """Only aspect_ratio and the named image sizes are understood by response_format."""
+    if key == "aspect_ratio":
+        return True
+    return key == "image_size" and not (isinstance(value, str) and _PIXEL_IMAGE_SIZE.match(value.strip()))
+
+
+def _split_image_config(image_config: object) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    """Split image_config into the legacy fields that move to response_format and the ones that stay.
+
+    Google's image models read a custom ``WxH`` pixel ``image_size``, ``task`` and the
+    newer image_config fields only inside ``generation_config``.
+    """
+    items: Final = _image_config_items(image_config)
+    entries: Final[Mapping[str, object]] = {key: items[key] for key in items.keys()}
+    migrated_keys: Final = frozenset(
+        key for key, value in entries.items() if _migrates_into_response_format(key, value)
+    )
+    return only(entries, *migrated_keys), without(entries, *migrated_keys)
+
+
+def _split_generation_config_image_config(
+    generation_config: object,
+) -> tuple[object, Mapping[str, object] | None]:
+    """Return generation_config as it should be sent, plus the image_config fields that migrate away.
+
+    Returns ``None`` as the second element when no ``response_format`` image entry should be emitted;
+    returns ``{}`` when the caller passed an explicit empty ``image_config: {}`` so legacy callers
+    still receive ``{"type": "image"}``.
+    """
+    generation_config_mapping: Final = as_str_mapping(generation_config)
+    if not isinstance(generation_config_mapping, dict):
+        return generation_config, None
+    image_config: Final = generation_config_mapping.get("image_config")
+    remaining_config: Final = without(generation_config_mapping, "image_config")
+    if image_config is None:
+        return remaining_config or None, None
+    legacy_fields, kept_fields = _split_image_config(image_config)
+    kept_config: Final[Mapping[str, object]] = (
+        {**remaining_config, "image_config": kept_fields} if kept_fields else remaining_config
+    )
+    migrated: Final[Mapping[str, object] | None] = (
+        legacy_fields if (legacy_fields or not kept_fields) else None
+    )
+    return kept_config or None, migrated
 
 
 def _interaction_body(response: _InteractionPayloadSource) -> _InteractionPayload:
@@ -199,8 +251,10 @@ class GoogleAIStudioInteractionsConfig(BaseInteractionsAPIConfig):
 
         - ``response_mime_type`` is folded into ``response_format`` and stripped from
           the body (the field was removed in Api-Revision 2026-05-20).
-        - ``generation_config.image_config`` is moved to a ``response_format`` entry
-          with ``"type": "image"`` (also removed from generation_config in 2026-05-20).
+        - the legacy ``generation_config.image_config`` fields (``aspect_ratio`` and the
+          named ``image_size`` values) are moved to a ``response_format`` entry with
+          ``"type": "image"`` (also removed from generation_config in 2026-05-20).
+          Everything else in ``image_config`` stays in ``generation_config``.
         """
         request_body: Final[dict[str, object]] = {}
 
@@ -258,21 +312,17 @@ class GoogleAIStudioInteractionsConfig(BaseInteractionsAPIConfig):
         if response_format is not None:
             request_body["response_format"] = response_format
 
-        # image_config moves out of generation_config into response_format.
+        # Only the legacy image_config fields move out of generation_config into response_format.
         generation_config: object = optional_params.get("generation_config")
         if generation_config is not None:
-            image_config = None
-            generation_config_mapping: Final = as_str_mapping(generation_config)
-            if isinstance(generation_config_mapping, dict):
-                image_config = generation_config_mapping.get("image_config")
-                generation_config = without(generation_config_mapping, "image_config") or None
+            generation_config, migrated_image_config = _split_generation_config_image_config(generation_config)
 
             if generation_config is not None:
                 request_body["generation_config"] = generation_config
 
-            if image_config is not None:
-                # Move image_config to response_format with type=image.
-                image_rf: Final[_JsonObject] = {"type": "image", **_image_config_items(image_config)}
+            if migrated_image_config is not None:
+                # Move the migrated image_config fields to response_format with type=image.
+                image_rf: Final[_JsonObject] = {"type": "image", **migrated_image_config}
                 existing_rf: Final = request_body.get("response_format")
                 if existing_rf is None:
                     request_body["response_format"] = image_rf

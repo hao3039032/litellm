@@ -1,5 +1,5 @@
-# Custom patches on upstream v1.112.1, including the OpenCode session fallback.
-FROM ghcr.io/berriai/litellm:v1.112.1@sha256:2a7674629d3fe9307c7906a2d72488de6a875e27228fbe0332756753ec4d24b2
+# Custom patches on upstream v1.113.1, including the OpenCode session fallback.
+FROM ghcr.io/berriai/litellm:v1.113.1@sha256:e66ca4822ce39747f4e27137370bc426d49432d5f0097ea23dfc4aafa4980aab
 
 # The release image runs as 65532:65532, so the venv install and the file patches need root.
 USER root
@@ -46,6 +46,6 @@ COPY litellm/llms/gemini/interactions/transformation.py /app/.venv/lib/python3.1
 USER 65532:65532
 
 LABEL org.opencontainers.image.title="litellm (zai/glm thinking patch)"
-LABEL org.opencontainers.image.description="Fork of berriai/litellm v1.112.1 with custom ZAI, client header, image, and Responses API fixes"
+LABEL org.opencontainers.image.description="Fork of berriai/litellm v1.113.1 with custom ZAI, client header, image, and Responses API fixes"
 LABEL org.opencontainers.image.source="https://github.com/hao3039032/litellm/tree/lw-litellm-staging"
-LABEL org.opencontainers.image.base.name="ghcr.io/berriai/litellm:v1.112.1"
+LABEL org.opencontainers.image.base.name="ghcr.io/berriai/litellm:v1.113.1"

@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
@@ -15,7 +16,7 @@ class ImageEditOptionalRequestParams(TypedDict, total=False):
 
     background: Literal["transparent", "opaque", "auto"] | None
     input_fidelity: Literal["high", "low"] | None
-    markup: ReadOnly[FileTypes | list[FileTypes] | None]  # mutable-ok: a tuple is one upload, a list is several
+    markup: ReadOnly[FileTypes | Sequence[FileTypes] | None]
     mask: str | None
     n: int | None
     output_compression: ReadOnly[int | None]

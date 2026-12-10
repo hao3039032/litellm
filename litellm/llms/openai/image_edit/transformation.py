@@ -35,6 +35,7 @@ else:
 _DECODED_JSON: Final = TypeAdapter(object)
 _UPLOAD_TUPLE: Final = TypeAdapter(tuple[object, ...])
 _UPLOAD_LIST: Final = TypeAdapter(list[object])
+_MARKUP_SEQUENCE: Final = TypeAdapter(Sequence[object])
 
 
 class _ImageResponseFields(TypedDict, total=False, extra_items=object):
@@ -65,6 +66,16 @@ def _first_upload(upload: object) -> object:
     if not isinstance(upload, list):
         return upload
     uploads: Final = _UPLOAD_LIST.validate_python(raw)
+    return uploads[0] if uploads else None
+
+
+def _first_markup_upload(upload: object) -> object:
+    parts: Final = _as_upload_tuple(upload)
+    if parts is not None and len(parts) >= 2 and isinstance(parts[0], (str, type(None))):
+        return upload
+    if not isinstance(upload, Sequence) or isinstance(upload, (str, bytes)):
+        return upload
+    uploads: Final = _MARKUP_SEQUENCE.validate_python(upload)
     return uploads[0] if uploads else None
 
 
@@ -190,7 +201,7 @@ class OpenAIImageEditConfig(BaseImageEditConfig):
         _image_list: Final = request_dict.get("image")
         single_file_uploads: Final = (
             ("mask", _first_upload(request_dict.get("mask"))),
-            ("markup", _first_upload(request_dict.get("markup"))),
+            ("markup", _first_markup_upload(request_dict.get("markup"))),
         )
         not_a_file_field: Final = next(
             (field_name for field_name, upload in single_file_uploads if isinstance(upload, (Mapping, str))), None

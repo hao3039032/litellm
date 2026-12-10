@@ -409,6 +409,55 @@ def test_transform_image_edit_request_unpacks_markup_tuples(
     assert markup_part[1] == expected_part
 
 
+@pytest.mark.parametrize(
+    "markup",
+    (
+        b"markup-payload",
+        [b"markup-payload", b"unused-payload"],
+        (b"markup-payload", b"unused-payload"),
+        (b"markup-payload",),
+        (("overlay.png", b"markup-payload"), ("ignored.png", b"unused-payload")),
+        ("overlay.png", b"markup-payload"),
+        (None, b"markup-payload"),
+        ("overlay.png", b"markup-payload", "image/png"),
+        ("overlay.png", b"markup-payload", "image/png", {"X-Upload": "markup"}),
+    ),
+)
+def test_markup_sequences_send_only_the_first_file(image_edit_config: OpenAIImageEditConfig, markup: object) -> None:
+    data, files = image_edit_config.transform_image_edit_request(
+        model="test-image",
+        prompt="Apply the marked changes",
+        image=b"image-payload",
+        image_edit_optional_request_params={"markup": markup},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+    request: Final = httpx.Request("POST", "https://example.test/images/edits", data=data, files=files)
+    body: Final = request.read()
+
+    assert body.count(b'name="markup"; filename=') == 1
+    assert b"\r\n\r\nmarkup-payload\r\n" in body
+    assert b"unused-payload" not in body
+    assert b"\r\n\r\nimage-payload\r\n" in body
+
+
+@pytest.mark.parametrize("markup", ([], ()))
+def test_empty_markup_sequences_send_no_markup_part(image_edit_config: OpenAIImageEditConfig, markup: object) -> None:
+    data, files = image_edit_config.transform_image_edit_request(
+        model="test-image",
+        prompt="Apply the marked changes",
+        image=b"image-payload",
+        image_edit_optional_request_params={"markup": markup},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+    request: Final = httpx.Request("POST", "https://example.test/images/edits", data=data, files=files)
+    body: Final = request.read()
+
+    assert b'name="markup"' not in body
+    assert b"\r\n\r\nimage-payload\r\n" in body
+
+
 def test_transform_image_edit_request_detects_content_type_of_a_two_part_tuple(
     image_edit_config: OpenAIImageEditConfig,
 ) -> None:

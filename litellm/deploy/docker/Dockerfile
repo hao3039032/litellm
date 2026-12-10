@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
 # Base image for building
-ARG LITELLM_BUILD_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:ae9575b121f5776e2f04e192064bc2c5665af9d1c425d620dc773aca31698712
+ARG LITELLM_BUILD_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:2e22ccbdda930c47e6b315a6a41a7480c595fc0a0ddfadda0fad58b1edb86e54
 
 # Runtime image
-ARG LITELLM_RUNTIME_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:ae9575b121f5776e2f04e192064bc2c5665af9d1c425d620dc773aca31698712
+ARG LITELLM_RUNTIME_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:2e22ccbdda930c47e6b315a6a41a7480c595fc0a0ddfadda0fad58b1edb86e54
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a
 # Pinned by digest like the other base images; bump explicitly on Node upgrades.
 ARG UI_BUILD_IMAGE=node:24.19-alpine3.24@sha256:d32cdf619f63fe0471182d08996dd516c6275bb5fd31ae06e55a570bd9e1ad43
@@ -13,6 +13,21 @@ ARG PGBOUNCER_VERSION=1.26.0
 ARG PGBOUNCER_SHA256=afd25dd61ee6775d37b40629b87ce08736b3e6955f3057bb212e410fbf21c71d
 
 FROM $UV_IMAGE AS uvbin
+
+FROM $LITELLM_BUILD_IMAGE AS prisma-openssl-builder
+ARG OPENSSL_VERSION=3.5.9
+ARG OPENSSL_SHA256=603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+USER root
+RUN apk add --no-cache build-base perl curl
+WORKDIR /build
+RUN curl -fsSL -o openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" && \
+    echo "${OPENSSL_SHA256}  openssl.tar.gz" | sha256sum -c - && \
+    tar xzf openssl.tar.gz --strip-components=1 && \
+    ./Configure --prefix=/opt/prisma-openssl --openssldir=/opt/prisma-openssl/ssl shared no-tests && \
+    make -s -j"$(nproc)" build_libs && \
+    mkdir -p /runtime/usr/lib /runtime/opt/prisma-openssl/ssl && \
+    install -m 0755 libssl.so.3 libcrypto.so.3 /runtime/usr/lib/ && \
+    ln -s /etc/ssl/cert.pem /etc/ssl/certs /runtime/opt/prisma-openssl/ssl/
 
 FROM $LITELLM_BUILD_IMAGE AS pgbouncer-builder
 ARG PGBOUNCER_VERSION
@@ -155,10 +170,12 @@ USER root
 RUN echo "https://packages.wolfi.dev/os" >> /etc/apk/repositories
 
 RUN for i in 1 2 3; do \
-      apk add --no-cache bash openssl libssl3 tzdata nodejs python-3.13 libsndfile libatomic libevent nginx && break; \
+      apk add --no-cache bash openssl-4.0 '!libssl3' '!libcrypto3' tzdata nodejs python-3.13 libsndfile libatomic libevent nginx && break; \
       [ "$i" = 3 ] && { echo "apk add failed after 3 retries" >&2; exit 1; }; \
       sleep 5; \
     done
+COPY --from=prisma-openssl-builder /runtime/ /
+RUN ldconfig
 COPY --from=pgbouncer-builder /usr/local/bin/pgbouncer /usr/local/bin/pgbouncer
 
 WORKDIR /app
@@ -197,6 +214,8 @@ COPY litellm/ui/nginx.conf /etc/nginx/nginx.conf
 COPY litellm/ui/docker-entrypoint.d/40-litellm-runtime-config.sh /app/ui/docker-entrypoint.d/40-litellm-runtime-config.sh
 
 RUN find /app/.venv -depth -type d -path "*/tornado/test" -exec rm -rf {} + && \
+    python -m compileall -q -j0 --invalidation-mode checked-hash \
+        "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" && \
     mkdir -p /app/.cache /var/run/litellm && \
     chown -R 65532:0 /app /var/lib/litellm /var/run/litellm && \
     chmod -R g=u,g+w /app/.cache /var/lib/litellm /var/run/litellm && \
@@ -209,6 +228,7 @@ RUN find /app/.venv -depth -type d -path "*/tornado/test" -exec rm -rf {} + && \
     ls /opt/prisma/binaries/node_modules/@prisma/engines/query-engine-* >/dev/null && \
     python -c "from prisma.client import BINARY_PATHS; paths = list(BINARY_PATHS.query_engine.values()); assert paths and all(p.startswith('/opt/prisma/') for p in paths), paths" && \
     python -c "from litellm.rust_bridge import _native" && \
+    python -c "import importlib.util, os, sysconfig; src = os.path.join(sysconfig.get_path('purelib'), 'litellm', 'proxy', 'proxy_server.py'); assert os.path.exists(importlib.util.cache_from_source(src)), src" && \
     python -c "import gateway.launch, litellm.runtime.backend.main"
 
 USER 65532:65532

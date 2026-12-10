@@ -14,8 +14,8 @@ use serde_json::{Map, Value};
 
 use crate::{
     limiter::{
-        Candidate, FailureFacts, IoUsage, ModelFacts, PolicyFacts, PostCallFailureFacts, PtuFacts,
-        SuccessFacts, TargetFacts,
+        Candidate, EMBEDDING_CALL_TYPES, FailureFacts, IoUsage, ModelFacts, PolicyFacts,
+        PostCallFailureFacts, PtuFacts, SuccessFacts, TargetFacts,
     },
     ptu::{Ceiling, Usage, settlement_tokens},
     settings::TokenRateLimitType,
@@ -113,6 +113,8 @@ pub struct LoggedCall {
     /// The callback's `combined_usage_object`.
     #[serde(default)]
     pub combined: LoggedObject,
+    #[serde(default)]
+    pub provider_billed: bool,
     /// Whether a non-streamed round ended before a nested call reused the request's slot, so the
     /// slot is now that call's to release.
     #[serde(default)]
@@ -207,6 +209,13 @@ fn counted_and_cached(usage: Option<&UsageObject>, kind: TokenRateLimitType) -> 
         TokenRateLimitType::Output => (count(members.get("completion_tokens")), 0),
         TokenRateLimitType::Input => (count(members.get("prompt_tokens")), cached),
         TokenRateLimitType::Total => (count(members.get("total_tokens")), cached),
+    }
+}
+
+fn reported_tokens(usage: Option<&UsageObject>, kind: TokenRateLimitType) -> i64 {
+    match charged_tokens(usage, kind) {
+        0 => aggregate_only(usage),
+        charged => charged,
     }
 }
 
@@ -387,6 +396,12 @@ impl LoggedCall {
         }
     }
 
+    fn embedding(&self) -> bool {
+        self.call_type
+            .as_deref()
+            .is_some_and(|call_type| EMBEDDING_CALL_TYPES.contains(&call_type))
+    }
+
     fn socket(&self) -> bool {
         self.call_type.as_deref() == Some(RESPONSES_WEBSOCKET_CALL_TYPE)
     }
@@ -435,7 +450,7 @@ impl LoggedCall {
     pub fn recovered(&self, kind: TokenRateLimitType) -> (i64, i64, Option<Usage>) {
         match self.combined_usage() {
             Some(usage @ UsageObject::Chat { members })
-                if count(members.get("completion_tokens")) > 0 =>
+                if self.provider_billed || count(members.get("completion_tokens")) > 0 =>
             {
                 (
                     charged_tokens(Some(usage), kind),
@@ -445,6 +460,12 @@ impl LoggedCall {
             }
             _ => (0, 0, None),
         }
+    }
+
+    pub fn billed_with_usage(&self) -> bool {
+        self.provider_billed
+            && reconciled(self.combined_usage())
+                .is_some_and(|usage| usage.prompt_tokens > 0 || usage.completion_tokens > 0)
     }
 
     pub fn failure_facts(&self, kind: TokenRateLimitType) -> FailureFacts {
@@ -474,10 +495,15 @@ impl LoggedCall {
         keep_slot: bool,
     ) -> SuccessFacts {
         let usage = self.success_usage();
-        let total_tokens = match charged_tokens(usage, kind) {
-            0 => aggregate_only(usage),
-            charged => charged,
+        let total_tokens = match reported_tokens(usage, kind) {
+            0 if self.embedding() && kind == TokenRateLimitType::Total => {
+                reported_tokens(usage, TokenRateLimitType::Input)
+            }
+            tokens => tokens,
         };
+        let embedding_reported_no_tokens = self.embedding()
+            && reported_tokens(usage, TokenRateLimitType::Total) == 0
+            && reported_tokens(usage, TokenRateLimitType::Input) == 0;
         let settled = match usage {
             Some(usage) => reconciled(source(usage)),
             None => self.response.reconciled(),
@@ -519,6 +545,9 @@ impl LoggedCall {
             exempt: self.exempt(),
             total_tokens,
             cached_tokens_left_out: cached_tokens_left_out(usage, kind),
+            settles_at_reservation: embedding_reported_no_tokens
+                && kind != TokenRateLimitType::Output,
+            embedding_reported_no_tokens,
             team_label: self.team_label(),
             targets,
             served_model: resolved.served_model.clone(),
@@ -712,6 +741,31 @@ mod tests {
                 Some(Usage {
                     prompt_tokens: 10,
                     completion_tokens: 5,
+                    cached_tokens: 0,
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn a_failure_the_provider_billed_settles_at_its_usage_without_output() {
+        let call = LoggedCall {
+            combined: LoggedObject::Usage {
+                usage: chat(
+                    json!({"prompt_tokens": 777, "completion_tokens": 0, "total_tokens": 777}),
+                ),
+            },
+            provider_billed: true,
+            ..LoggedCall::default()
+        };
+        assert_eq!(
+            call.recovered(TokenRateLimitType::Total),
+            (
+                777,
+                0,
+                Some(Usage {
+                    prompt_tokens: 777,
+                    completion_tokens: 0,
                     cached_tokens: 0,
                 })
             )

@@ -1,5 +1,5 @@
-from collections.abc import Sequence
-from typing import Literal
+from dataclasses import dataclass
+from typing import Final, Literal
 
 from typing_extensions import ReadOnly, TypedDict
 
@@ -15,8 +15,8 @@ class ImageEditOptionalRequestParams(TypedDict, total=False):
 
     background: Literal["transparent", "opaque", "auto"] | None
     input_fidelity: Literal["high", "low"] | None
+    markup: ReadOnly[FileTypes | list[FileTypes] | None]  # mutable-ok: a tuple is one upload, a list is several
     mask: str | None
-    markup: ReadOnly[FileTypes | Sequence[FileTypes] | None]
     n: int | None
     output_compression: ReadOnly[int | None]
     output_format: ReadOnly[Literal["png", "jpeg", "webp"] | None]
@@ -37,3 +37,12 @@ class ImageEditRequestParams(ImageEditOptionalRequestParams, total=False):
     image: FileTypes
     prompt: str
     model: str | None
+
+
+IMAGE_CONFIG_FIELDS: Final = ("imageConfig", "image_config")
+
+
+@dataclass(frozen=True, slots=True)
+class UnsupportedImageParam:
+    param: str
+    reason: str

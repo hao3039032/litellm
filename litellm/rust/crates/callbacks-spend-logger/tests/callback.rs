@@ -886,9 +886,12 @@ async fn a_claimed_job_row_keeps_the_metadata_fields_of_its_request_settings(
         .map(String::as_str)
         .collect();
     assert_eq!(
-        names
-            .iter()
-            .all(|name| ["cold_storage_object_key", "status"].contains(name)),
+        names.iter().all(|name| [
+            "cold_storage_object_key",
+            "litellm_previous_response_ids",
+            "status"
+        ]
+        .contains(name)),
         cut,
         "{names:?}"
     );
@@ -952,6 +955,33 @@ async fn a_failure_releases_the_reservation_and_writes_every_billed_row(golden: 
         ]
     );
     assert_eq!(ran.written_back.unwrap().finalized, Some(true));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_failed_tool_call_inside_the_request_keeps_its_reservation_and_still_writes_its_row(
+    golden: (Json, Json),
+) {
+    let (config, row) = golden;
+    let harness = harness(Store::default());
+    let mut request = failure(&config, vec![row]);
+    request["nested_tool_call"] = json!(true);
+
+    let ran = run(
+        &harness,
+        failure_input(
+            request,
+            json!({"failure_row_response_cost": 0.0}),
+            Json::Null,
+            Some(reservation()),
+        ),
+        false,
+    )
+    .await;
+
+    assert_eq!(counter(&harness, KEY_COUNTER), Some(5.0));
+    assert!(ran.written_back.is_none());
+    assert_eq!(queued(&harness).len(), 1);
 }
 
 #[rstest]

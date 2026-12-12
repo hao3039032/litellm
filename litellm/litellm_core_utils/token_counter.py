@@ -901,6 +901,10 @@ class _MessageCountParams:
     def pdf_pricing(self) -> PdfPagePricing:
         return pdf_page_pricing(self._model)
 
+    @cached_property
+    def media_models(self) -> tuple[str, ...]:
+        return (self._model,) if self._model else ()
+
 
 def _tool_choice_tokens(
     model: str, tool_section: ChatTemplateToolSection | None, bills_no_tool_choice: bool
@@ -1155,6 +1159,7 @@ def _count_messages(
                     use_default_image_token_count,
                     default_token_count,
                     params.pdf_pricing,
+                    media_models=params.media_models,
                 )
             elif key == "provider_specific_fields":
                 num_tokens += sum(map(params.count_function, _compaction_summaries(value)))
@@ -2028,6 +2033,8 @@ def _count_document_tokens(
     use_default_image_token_count: bool,
     default_token_count: int | None,
     pdf_pricing: PdfPagePricing = "claude",
+    *,
+    media_models: Sequence[str] = (),
 ) -> int:
     source: Final = document["source"]
     metadata_tokens: Final = sum(
@@ -2040,7 +2047,12 @@ def _count_document_tokens(
         if isinstance(content, str):
             return metadata_tokens + count_function(content)
         return metadata_tokens + _count_content_list(
-            count_function, content, use_default_image_token_count, default_token_count, pdf_pricing
+            count_function,
+            content,
+            use_default_image_token_count,
+            default_token_count,
+            pdf_pricing,
+            media_models=media_models,
         )
     return metadata_tokens + _count_opaque_document_tokens(
         _anthropic_image_source_data(source), count_function, use_default_image_token_count, pdf_pricing
@@ -2104,6 +2116,7 @@ def _count_anthropic_content(
     pdf_pricing: PdfPagePricing = "claude",
     *,
     _content_depth: int = 0,
+    media_models: Sequence[str] = (),
 ) -> int:
     """
     Count tokens in Anthropic-specific content blocks (tool_use, tool_result, etc.).
@@ -2120,6 +2133,7 @@ def _count_anthropic_content(
             use_default_image_token_count,
             default_token_count,
             pdf_pricing,
+            media_models=media_models,
         )
     server_fields: Final = _ANTHROPIC_SERVER_TOOL_FIELDS.get(content_type) if isinstance(content_type, str) else None
     fields: Final[Mapping[str, object]] = (
@@ -2148,6 +2162,7 @@ def _count_anthropic_content(
                     use_default_image_token_count,
                     default_token_count,
                     pdf_pricing,
+                    media_models=media_models,
                 )
             elif isinstance(field_value, dict):
                 if (
@@ -2162,6 +2177,7 @@ def _count_anthropic_content(
                         default_token_count,
                         pdf_pricing,
                         _content_depth=_content_depth + 1,
+                        media_models=media_models,
                     )
                 else:
                     tokens += count_function(str(field_value))
@@ -2189,6 +2205,11 @@ _TEXT_FIELD_BY_BLOCK_TYPE: Final = MappingProxyType(
         "fallback": "text",
     }
 )
+
+
+def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCounterFunction) -> int:
+    tool_name: Final = str(c.get("tool_name") or "")
+    return count_function(tool_name) if tool_name else 0
 
 
 def _is_text_block(block: object) -> bool:
@@ -2230,6 +2251,8 @@ def _count_content_list(
     use_default_image_token_count: bool,
     default_token_count: int | None,
     pdf_pricing: PdfPagePricing = "claude",
+    *,
+    media_models: Sequence[str] = (),
 ) -> int:
     """Recursively count tokens from a list of content blocks."""
     try:
@@ -2257,6 +2280,7 @@ def _count_content_list(
                     use_default_image_token_count,
                     default_token_count,
                     pdf_pricing,
+                    media_models=media_models,
                 )
             elif c["type"] == "file":
                 num_tokens += _count_file_tokens(
@@ -2265,10 +2289,6 @@ def _count_content_list(
                     use_default_image_token_count,
                     pdf_pricing,
                 )
-            elif (audio_block := as_str_mapping(c)) is not None and audio_block.get("type") == "input_audio":
-                from litellm.litellm_core_utils.audio_utils.utils import estimate_audio_tokens
-
-                num_tokens += estimate_audio_tokens(_input_audio_base64_data(audio_block))
             elif (
                 c["type"] in ("tool_use", "tool_result", "search_result") or c["type"] in _ANTHROPIC_SERVER_TOOL_FIELDS
             ):
@@ -2278,20 +2298,14 @@ def _count_content_list(
                     use_default_image_token_count,
                     default_token_count,
                     pdf_pricing,
+                    media_models=media_models,
                 )
             elif c["type"] == "tool_reference":
-                # Anthropic tool-search reference block: a lightweight pointer to
-                # a deferred tool, e.g. {"type": "tool_reference", "tool_name": ...}.
-                # The full tool definition is counted via the `tools` param, so we
-                # only count the referenced name here. Without this branch,
-                # token_counter raises on tool-search traffic; on the streaming
-                # anthropic_messages path that nulls response_cost and causes the
-                # proxy to drop the SpendLogs row entirely (silent cost undercount).
-                tool_name = str(c.get("tool_name") or "")
-                if tool_name:
-                    num_tokens += count_function(tool_name)
+                num_tokens += _count_tool_reference_block(c, count_function)
             elif (change := as_str_mapping(c)) is not None and change.get("type") in ("tool_addition", "tool_removal"):
                 num_tokens += _tool_change_tokens(count_function, as_str_mapping(change.get("tool")))
+            elif c["type"] == "input_audio":
+                num_tokens += estimate_media_block_tokens(c, media_models, None)
             else:
                 content_type = c.get("type", type(c).__name__) if isinstance(c, dict) else type(c).__name__
                 raise UnsupportedContentTypeError(

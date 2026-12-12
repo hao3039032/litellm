@@ -4288,7 +4288,9 @@ def test_custom_tokenizer_counts_are_not_memoized():
     assert encoder.calls == 2
 
 
-def test_token_counter_counts_input_audio_blocks_without_raising():
+@pytest.mark.parametrize("model", ["gpt-6.3-astra", "gemini/gemini-audio-test"])
+@pytest.mark.parametrize("container", ["direct", "tool_result", "document"])
+def test_token_counter_counts_input_audio_blocks_without_raising(model: str, container: str) -> None:
     import base64
     import io
     import wave
@@ -4301,36 +4303,39 @@ def test_token_counter_counts_input_audio_blocks_without_raising():
         wav.writeframes(b"\x00\x00" * 16000)
     wav_b64: Final = base64.b64encode(buffer.getvalue()).decode("ascii")
 
+    from litellm.litellm_core_utils.token_counter import estimate_media_block_tokens
+
+    def wrap(part: Mapping[str, object]) -> Mapping[str, object]:
+        if container == "tool_result":
+            return {"type": "tool_result", "tool_use_id": "call_audio", "content": [part]}
+        if container == "document":
+            return {"type": "document", "source": {"type": "content", "content": [part]}}
+        return part
+
+    audio: Final = {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}
+    prompt: Final = {"type": "text", "text": "Describe"}
     chat_audio_tokens: Final = token_counter_new(
-        model="gpt-6.3-astra",
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}},
-                    {"type": "text", "text": "Describe"},
-                ],
-            }
-        ],
+        model=model, messages=[{"role": "user", "content": [wrap(audio), prompt]}]
     )
     responses_audio_tokens: Final = token_counter_new(
-        model="gpt-6.3-astra",
+        model=model,
         messages=[
             {
                 "role": "user",
                 "content": [
-                    {"type": "input_audio", "audio_url": f"data:audio/wav;base64,{wav_b64}"},
-                    {"type": "text", "text": "Describe"},
+                    wrap({"type": "input_audio", "audio_url": f"data:audio/wav;base64,{wav_b64}"}),
+                    prompt,
                 ],
             }
         ],
     )
+    text_tokens: Final = token_counter_new(model=model, messages=[{"role": "user", "content": [prompt]}])
     file_id_audio_tokens: Final = token_counter_new(
-        model="gpt-6.3-astra",
+        model=model,
         messages=[{"role": "user", "content": [{"type": "input_audio", "file_id": "file-audio-1"}]}],
     )
 
     assert chat_audio_tokens == responses_audio_tokens
-    assert 10 <= responses_audio_tokens < 200
+    assert chat_audio_tokens - text_tokens == estimate_media_block_tokens(audio, (model,), model)
     assert file_id_audio_tokens > 0
 

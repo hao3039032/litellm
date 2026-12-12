@@ -47,6 +47,7 @@ COPY litellm/model_prices_and_context_window_backup.json /app/.venv/lib/python3.
 COPY litellm/litellm_core_utils/prompt_templates/tpm_media_utils.py /app/.venv/lib/python3.13/site-packages/litellm/litellm_core_utils/prompt_templates/tpm_media_utils.py
 COPY litellm/litellm_core_utils/prompt_templates/file_id_utils.py /app/.venv/lib/python3.13/site-packages/litellm/litellm_core_utils/prompt_templates/file_id_utils.py
 COPY litellm/litellm_core_utils/token_counter.py /app/.venv/lib/python3.13/site-packages/litellm/litellm_core_utils/token_counter.py
+COPY litellm/litellm_core_utils/audio_utils/utils.py /app/.venv/lib/python3.13/site-packages/litellm/litellm_core_utils/audio_utils/utils.py
 COPY litellm/litellm_core_utils/cloud_storage_security.py /app/.venv/lib/python3.13/site-packages/litellm/litellm_core_utils/cloud_storage_security.py
 COPY litellm/proxy/spend_tracking/input_tokens.py /app/.venv/lib/python3.13/site-packages/litellm/proxy/spend_tracking/input_tokens.py
 COPY litellm/llms/openai/responses/transformation.py /app/.venv/lib/python3.13/site-packages/litellm/llms/openai/responses/transformation.py

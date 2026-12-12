@@ -76,7 +76,6 @@ from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
-    responses_input_for_token_count,
 )
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
 from litellm.types.integrations.custom_logger import converted_stream_requested
@@ -2098,13 +2097,11 @@ def _estimate_usage_from_text(
     *,
     use_default_image_token_count: bool = False,
 ) -> ResponseAPIUsage:
-    projected: Final = responses_input_for_token_count(
-        request_input  # pyright: ignore[reportArgumentType]  # raw Responses input is a string or item list
-    )
     messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(  # pyright: ignore[reportUnknownMemberType]  # the transformer's signature is partially untyped
-        input=projected,
+        input=request_input,  # pyright: ignore[reportArgumentType]  # raw Responses input is a string or item list
         responses_api_request=dict(responses_api_request),
         only_since_compaction=True,
+        count_audio_files=True,
     )
     input_tokens: Final = litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
         model=model, messages=messages, use_default_image_token_count=use_default_image_token_count

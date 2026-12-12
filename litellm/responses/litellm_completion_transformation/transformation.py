@@ -1799,6 +1799,7 @@ class LiteLLMCompletionResponsesConfig:
         tool_names: SentToolNames | None = None,
         route_fills_empty_user_turns: Callable[[], bool] | None = None,
         keep_tool_references: bool = False,
+        count_audio_files: bool = False,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -1863,7 +1864,8 @@ class LiteLLMCompletionResponsesConfig:
         dumped_input: Final = with_compaction_items_as_params(input_items)
         read_input: Final = _input_to_read(dumped_input, only_since_compaction, native_compaction)
         sent_input: Final = _without_item_keys(
-            read_input, _dropped_item_keys(item_cache_control, tool_call_provider_fields)
+            responses_input_for_token_count(read_input) if count_audio_files else read_input,
+            _dropped_item_keys(item_cache_control, tool_call_provider_fields),
         )
         names: Final = (
             tool_names

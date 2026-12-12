@@ -6619,7 +6619,8 @@ class TestResponsesInputTokens:
             app.dependency_overrides.pop(_proxy_managed_files_hook, None)
             app.dependency_overrides.pop(_proxy_general_settings, None)
 
-    def test_file_audio_format_is_forwarded_to_native_count_without_chat_validation(self) -> None:
+    @pytest.mark.parametrize("listed", [True, False])
+    def test_file_audio_format_is_forwarded_to_native_count_without_chat_validation(self, listed: bool) -> None:
         from litellm.litellm_core_utils.audio_utils.utils import DEFAULT_AUDIO_TOKEN_ESTIMATE
 
         audio: Final = {
@@ -6627,7 +6628,8 @@ class TestResponsesInputTokens:
             "file_id": "file-recording",
             "format": {"type": "audio/pcm", "sample_rate": 16000},
         }
-        inputs: Final = [{"role": "user", "content": [audio]}]
+        message: Final = {"role": "user", "content": [audio]}
+        inputs: Final = [message] if listed else message
         response, counter = self._post_input_tokens({"model": "gpt-6.3-astra", "input": inputs})
         assert response.status_code == 200, response.text
         assert counter.call_args.kwargs["responses_request"]["input"] == inputs
@@ -6635,6 +6637,36 @@ class TestResponsesInputTokens:
         baseline: Final = litellm.token_counter(model=local.model, messages=[{"role": "user", "content": []}])
         counted: Final = litellm.token_counter(model=local.model, messages=local.messages)
         assert counted == baseline + DEFAULT_AUDIO_TOKEN_ESTIMATE
+
+    def test_audio_file_validation_only_reads_the_retained_turns_for_counting(self) -> None:
+        invalid: Final = {"type": "input_audio", "file_id": "file-old", "format": 42}
+        earlier: Final = {"role": "user", "content": [invalid]}
+        instructions: Final = {"role": "developer", "content": "Be concise."}
+        history: Final = [instructions, earlier, *_COMPACTED_INPUT]
+        model: Final = "gpt-6.3-astra"
+        response, counter = self._post_input_tokens({"model": model, "input": history})
+        assert response.status_code == 200, response.text
+        assert counter.call_args.kwargs["responses_request"]["input"] == history
+        assert counter.call_args.kwargs["request"].messages == [
+            instructions,
+            {"role": "user", "content": _COMPACTION_SUMMARY},
+            {"role": "user", "content": _NEXT_TURN["content"]},
+        ]
+        rejected, rejected_counter = self._post_input_tokens({"model": model, "input": [*_COMPACTED_INPUT, earlier]})
+        assert rejected.status_code == 400, rejected.text
+        assert "Invalid Responses media content" in rejected.text
+        rejected_counter.assert_not_awaited()
+
+    def test_count_keeps_the_original_tool_error_position_after_compaction(self) -> None:
+        history: Final = [
+            *_COMPACTED_INPUT,
+            {"type": "function_call", "name": "play", "arguments": "{}", "call_id": "call_play"},
+            {"type": "function_call_output", "call_id": {"id": "call_play"}, "output": "Done"},
+        ]
+        response, counter = self._post_input_tokens({"model": "gpt-6.3-astra", "input": history})
+        assert response.status_code == 400, response.text
+        assert f"input[{len(history) - 1}].call_id" in response.text
+        counter.assert_not_awaited()
 
     def test_string_input_returns_openai_input_tokens_shape(self):
         response, counter = self._post_input_tokens({"model": "gpt-4o", "input": "Hello, how are you?"})

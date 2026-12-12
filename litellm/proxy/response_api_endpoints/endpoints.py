@@ -1816,16 +1816,16 @@ def _responses_input_as_token_count_messages(
 ) -> tuple[Mapping[str, object], ...]:
     from litellm.responses.litellm_completion_transformation.transformation import (
         LiteLLMCompletionResponsesConfig,
-        responses_input_for_token_count,
     )
 
     transformed: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-        input=responses_input_for_token_count(input_value),
+        input=input_value,
         responses_api_request={
             "instructions": request_params.get("instructions"),
             "tools": request_params.get("tools"),
         },
         only_since_compaction=True,
+        count_audio_files=True,
     )
     return tuple(
         message if isinstance(message, dict) else message.model_dump(exclude_none=True) for message in transformed

@@ -11,6 +11,7 @@ import threading
 import time
 import weakref
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from datetime import datetime
 from typing import Final, Literal, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -1732,14 +1733,18 @@ async def test_completed_event_without_usage_counts_multimodal_input_as_messages
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fields", [{}, {"format": "wav"}, {"format": {"type": "audio/pcm", "sample_rate": 16000}}])
+@pytest.mark.parametrize("listed", [True, False])
 async def test_stream_without_usage_counts_audio_file_once_at_the_audio_rate(
-    fields: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+    fields: Mapping[str, object], listed: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.litellm_core_utils.audio_utils.utils import DEFAULT_AUDIO_TOKEN_ESTIMATE
     from litellm.responses.utils import ResponseAPILoggingUtils
 
     audio: Final = {"type": "input_audio", "file_id": "file-recording", **fields}
     text: Final = {"type": "input_text", "text": "Describe"}
+    message: Final = {"role": "user", "content": [audio, text]}
+    request_input: Final = [message] if listed else message
+    original: Final = deepcopy(request_input)
     iterator: Final = _make_iterator(
         sse_events=[
             _sse_event({"type": "response.output_text.delta", "delta": "hello world"}),
@@ -1747,10 +1752,11 @@ async def test_stream_without_usage_counts_audio_file_once_at_the_audio_rate(
         ],
         logging_obj=_logging_obj_stub(),
         config=_mock_config_with_completed_response(_responses_api_response_without_usage()),
-        request_data={"input": [{"role": "user", "content": [audio, text]}]},
+        request_data={"input": request_input},
     )
     async for _ in iterator:
         pass
+    assert request_input == original
     usage: Final = iterator.completed_response.response.usage
     baseline: Final = _estimate_usage_from_text(
         iterator.model, [{"role": "user", "content": [text]}], {}, "hello world"
@@ -3344,6 +3350,16 @@ _COMPACTED_INPUT: Final = [
     _NEXT_TURN,
 ]
 _SUMMARY_INPUT: Final = [{"type": "message", "role": "user", "content": _COMPACTION_SUMMARY}, _NEXT_TURN]
+
+
+def test_usage_estimate_ignores_audio_file_formats_before_compaction() -> None:
+    old_audio: Final = {"type": "input_audio", "file_id": "file-old", "format": 42}
+    retained_audio: Final = {"type": "input_audio", "file_id": "file-new"}
+    previous: Final = {"role": "user", "content": [old_audio]}
+    current: Final = {"role": "user", "content": [retained_audio]}
+    model: Final = "gpt-6.3-astra"
+    baseline: Final = _estimate_usage_from_text(model, [*_SUMMARY_INPUT, current], {}, "Dotonbori.")
+    assert _estimate_usage_from_text(model, [previous, *_COMPACTED_INPUT, current], {}, "Dotonbori.") == baseline
 
 
 def test_usage_estimate_counts_a_compaction_item_as_its_summary():

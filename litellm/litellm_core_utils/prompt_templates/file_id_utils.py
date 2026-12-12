@@ -1,7 +1,8 @@
 import io
 import mimetypes
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from functools import partial
 from os import PathLike
 from pathlib import Path
 from typing import Final, Protocol, cast  # noqa: TID251  # Existing casts retained unchanged in this pure move
@@ -181,25 +182,30 @@ def _with_provider_file_id(part: Mapping[str, object], provider_id: object) -> M
     return {**part, "file_id": provider_id}
 
 
-def _mapped_responses_file_container(value: object, model_id: object, mapping: object) -> object:
+def _mapped_responses_file_container(value: object, transform: Callable[[object], object]) -> object:
     parts: Final = as_object_list(value)
-    if parts is None:
-        return _mapped_responses_file_part(value, model_id, mapping)
-    return [_mapped_responses_file_part(part, model_id, mapping) for part in parts]
+    return transform(value) if parts is None else list(map(transform, parts))
 
 
-def _mapped_responses_file_item(value: object, model_id: object, mapping: object) -> object:
-    item: Final = as_str_mapping(_mapped_responses_file_part(value, model_id, mapping))
+def _mapped_responses_file_item(value: object, transform: Callable[[object], object]) -> object:
+    item: Final = as_str_mapping(transform(value))
     if item is None:
         return value
     return {
         **item,
         **{
-            key: _mapped_responses_file_container(item[key], model_id, mapping)
+            key: _mapped_responses_file_container(item[key], transform)
             for key in _responses_file_container_keys(item)
             if key in item
         },
     }
+
+
+def map_responses_file_parts(value: object, transform: Callable[[object], object]) -> object:
+    items: Final = as_object_list(value)
+    if items is None:
+        return value
+    return [_mapped_responses_file_item(item, transform) for item in items]
 
 
 def update_responses_input_with_model_file_ids(
@@ -207,10 +213,8 @@ def update_responses_input_with_model_file_ids(
     model_id: object = None,
     model_file_id_mapping: object = None,
 ) -> object:
-    items: Final = as_object_list(input)
-    if items is None:
-        return input
-    return [_mapped_responses_file_item(item, model_id, model_file_id_mapping) for item in items]
+    transform: Final = partial(_mapped_responses_file_part, model_id=model_id, mapping=model_file_id_mapping)
+    return map_responses_file_parts(input, transform)
 
 
 def _decode_vector_store_ids_in_tools(

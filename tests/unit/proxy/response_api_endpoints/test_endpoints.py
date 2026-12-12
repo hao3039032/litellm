@@ -6619,6 +6619,17 @@ class TestResponsesInputTokens:
             app.dependency_overrides.pop(_proxy_managed_files_hook, None)
             app.dependency_overrides.pop(_proxy_general_settings, None)
 
+    def test_file_audio_format_is_forwarded_to_native_count_without_chat_validation(self) -> None:
+        audio: Final = {
+            "type": "input_audio",
+            "file_id": "file-recording",
+            "format": {"type": "audio/pcm", "sample_rate": 16000},
+        }
+        inputs: Final = [{"role": "user", "content": [audio]}]
+        response, counter = self._post_input_tokens({"model": "gpt-6.3-astra", "input": inputs})
+        assert response.status_code == 200, response.text
+        assert counter.call_args.kwargs["responses_request"]["input"] == inputs
+
     def test_string_input_returns_openai_input_tokens_shape(self):
         response, counter = self._post_input_tokens({"model": "gpt-4o", "input": "Hello, how are you?"})
 

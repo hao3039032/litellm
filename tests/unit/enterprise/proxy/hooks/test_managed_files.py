@@ -7289,6 +7289,29 @@ async def test_image_edit_naming_64_distinct_files_is_not_rejected_for_size() ->
     assert _REQUEST_KWARGS.validate_python(result)["images"] == data["images"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["chat", "responses"])
+@pytest.mark.parametrize("encoded", [True, False])
+async def test_gemini_audio_tool_reference_checks_the_original_file_owner(surface: str, encoded: bool) -> None:
+    managed_files, _ = _managed_files_with_fake_prisma(_gemini_upload_row_stored_as_its_uri())
+    file_id: Final = (
+        encode_file_id_with_model(_GEMINI_UPLOAD_URI, "model-gemini") if encoded else _GEMINI_UPLOAD_URI
+    )
+    audio: Final = {"type": "input_audio", "file_id": file_id}
+    body: Final = (
+        {"messages": [{"role": "tool", "tool_call_id": "call_audio", "content": [audio]}]}
+        if surface == "chat"
+        else {"input": [{"type": "function_call_output", "call_id": "call_audio", "output": audio}]}
+    )
+    call_type: Final = "acompletion" if surface == "chat" else "aresponses"
+    stranger: Final = UserAPIKeyAuth(user_id="stranger", team_id="team-stranger")
+    owner: Final = UserAPIKeyAuth(user_id="owner", team_id="team-owner")
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(stranger, DualCache(), {**body}, call_type)
+    assert denied.value.status_code == 403
+    await managed_files.async_pre_call_hook(owner, DualCache(), {**body}, call_type)
+
+
 def _audio_owner_row() -> LiteLLM_ManagedFileTable:
     unified: Final = base64.b64encode(
         b"litellm_proxy:audio/wav;unified_id,audio-owner;target_model_names,audio-group;llm_output_file_id,file-embedded"

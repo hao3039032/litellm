@@ -84,6 +84,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     continues_empty_user_turns,
     is_empty_user_message,
 )
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import map_responses_file_parts, responses_file_id
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     is_anthropic_tool_search_use,
     message_field,
@@ -482,6 +483,24 @@ def _responses_audio_format_str(raw_format: object, mime: str) -> str:
     return "wav"
 
 
+def _audio_file_for_counting(value: object) -> object:
+    part: Final = as_str_mapping(value)
+    if part is None or part.get("type") != "input_audio" or not responses_file_id(part):
+        return value
+    declared: Final = (as_str_mapping(part.get("format")) or {}).get("type")
+    if "audio_url" in part or "input_audio" in part or not isinstance(declared, str) or not declared.strip():
+        return value
+    if _responses_audio_format_str(declared, "") != "pcm16":
+        return value
+    return {key: field for key, field in part.items() if key != "format"}
+
+
+def responses_input_for_token_count(value: str | ResponseInputParam) -> str | ResponseInputParam:
+    return cast(  # cast-ok: the projection only omits the bridge-specific PCM format from file references
+        str | ResponseInputParam, map_responses_file_parts(value, _audio_file_for_counting)
+    )
+
+
 def _responses_inline_audio(payload: str, audio_format: str, raw_format: object) -> Mapping[str, str]:
     if audio_format != "pcm16":
         return {"data": payload, "format": audio_format}
@@ -533,8 +552,9 @@ def _responses_audio_part(item: Mapping[str, object]) -> _ResponsesMediaPart:
         if file_format == "pcm16" and isinstance(raw_format, Mapping):
             raise _invalid_responses_media_error()
         file_item: Final[dict[str, object]] = {
-            **{key: value for key, value in item.items() if key != "format"},
+            "file_id": file_id,
             **({"format": file_format} if file_format is not None else {}),
+            **({"cache_control": item["cache_control"]} if "cache_control" in item else {}),
         }
         return _responses_file_part(file_item)
     return _validate_responses_media(_AUDIO_PART_ADAPTER, item)

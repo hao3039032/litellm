@@ -1996,10 +1996,13 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             HTTPException: If user doesn't have access to any of the files
         """
         for file_id in file_ids:
-            if _is_base64_encoded_unified_file_id(file_id) or (
-                include_gemini_files_api_uris and file_id.startswith(GEMINI_FILES_API_URI_PREFIXES)
-            ):
+            if _is_base64_encoded_unified_file_id(file_id):
                 await self.check_managed_file_id_access({"file_id": file_id}, user_api_key_dict)
+                continue
+            if include_gemini_files_api_uris:
+                original: Final = get_original_file_id(file_id)
+                if original != file_id or original.startswith(GEMINI_FILES_API_URI_PREFIXES):
+                    await self.check_managed_file_id_access({"file_id": original}, user_api_key_dict)
 
     async def async_pre_call_hook(
         self,

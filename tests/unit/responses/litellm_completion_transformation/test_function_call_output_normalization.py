@@ -366,6 +366,20 @@ def test_malformed_responses_input_audio_still_raises_sanitized_bad_request(bad_
     assert "private.wav" not in str(error.value)
 
 
+@pytest.mark.parametrize("kind", ["direct", "function_call_output"])
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        {"file_data": "https://example.invalid/other"},
+        {"file_url": "https://example.invalid/other"},
+        {"file": {"file_data": "https://example.invalid/other"}},
+    ],
+)
+def test_audio_file_bridge_sends_only_the_checked_reference(kind: str, conflict: dict[str, object]) -> None:
+    audio: Final = {"type": "input_audio", "file_id": "file-authorized", **conflict}
+    assert _normalize_media_content(kind, [audio]) == [{"type": "file", "file": {"file_id": "file-authorized"}}]
+
+
 @pytest.mark.parametrize("sample_rate", [8000, 16000, 24000, 48000])
 @pytest.mark.parametrize("kind", ["direct", "function_call_output", "custom_tool_call_output"])
 def test_responses_pcm_bridge_preserves_sample_rate_frames_and_caller(sample_rate: int, kind: str) -> None:

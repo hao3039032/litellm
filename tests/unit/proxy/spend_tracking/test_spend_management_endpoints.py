@@ -8821,9 +8821,18 @@ async def test_spend_calc_model_on_router_messages(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("with_audio", [False, True])
+@pytest.mark.parametrize(
+    ("with_audio", "pricing_source", "tiered"),
+    [
+        (False, "litellm_params", False),
+        (True, "litellm_params", False),
+        (True, "model_info", False),
+        (True, "litellm_params", True),
+        (True, "model_info", True),
+    ],
+)
 async def test_spend_calc_uses_the_deployments_audio_rate_only_for_audio(
-    monkeypatch: pytest.MonkeyPatch, with_audio: bool
+    monkeypatch: pytest.MonkeyPatch, with_audio: bool, pricing_source: str, tiered: bool
 ) -> None:
     import base64
     import io
@@ -8831,15 +8840,21 @@ async def test_spend_calc_uses_the_deployments_audio_rate_only_for_audio(
 
     from litellm.litellm_core_utils.audio_utils.utils import estimate_audio_tokens
 
-    model: Final = "openai/test-spend-audio"
+    model: Final = f"openai/test-spend-audio-{pricing_source}-{tiered}"
     group: Final = "custom-audio-spend"
     rates: Final = {"input_cost_per_token": 1e-6, "input_cost_per_audio_token": 1e-3, "output_cost_per_token": 0.0}
+    pricing: Final = {"tiered_pricing": [{"range": [0, 10000], **rates}]} if tiered else rates
     router: Final = Router(
         model_list=[
             {
                 "model_name": group,
-                "litellm_params": {"model": model, "api_key": "test-key", **rates},
-                "model_info": {"id": "custom-audio-spend-deployment"},
+                "litellm_params": {
+                    "model": model, "api_key": "test-key", **(pricing if pricing_source == "litellm_params" else {})
+                },
+                "model_info": {
+                    "id": f"{group}-{pricing_source}-{tiered}",
+                    **(pricing if pricing_source == "model_info" else {}),
+                },
             }
         ]
     )

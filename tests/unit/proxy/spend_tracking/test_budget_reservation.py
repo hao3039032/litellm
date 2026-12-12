@@ -1670,11 +1670,15 @@ async def test_compacted_audio_does_not_inflate_the_remaining_text_hold_or_input
     route: Final = "/v1/responses"
     counts: Final = await count_request_input_tokens(body, route, router, None, json.dumps(body).encode())
     floor: Final = estimate_request_input_cost(body, route, router, counts)
+    baseline_counts: Final = await count_request_input_tokens(
+        baseline, route, router, None, json.dumps(baseline).encode()
+    )
+    assert counts == baseline_counts
     assert counts[group] is not None
     assert floor == pytest.approx(counts[group] * rates["input_cost_per_token"])
-    assert floor == estimate_request_input_cost(baseline, route, router, counts)
+    assert floor == estimate_request_input_cost(baseline, route, router, baseline_counts)
     assert estimate_request_max_cost(body, route, router, counts) == estimate_request_max_cost(
-        baseline, route, router, counts
+        baseline, route, router, baseline_counts
     )
 
 

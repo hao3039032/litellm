@@ -1731,6 +1731,28 @@ async def test_completed_event_without_usage_counts_multimodal_input_as_messages
 
 
 @pytest.mark.asyncio
+async def test_stream_without_usage_keeps_estimate_for_native_audio_file_with_format() -> None:
+    audio: Final = {
+        "type": "input_audio", "file_id": "file-recording", "format": {"type": "audio/pcm", "sample_rate": 16000}
+    }
+    iterator: Final = _make_iterator(
+        sse_events=[
+            _sse_event({"type": "response.output_text.delta", "delta": "hello world"}),
+            _sse_event({"type": "response.completed", "response": {}}),
+        ],
+        logging_obj=_logging_obj_stub(),
+        config=_mock_config_with_completed_response(_responses_api_response_without_usage()),
+        request_data={"input": [{"role": "user", "content": [audio, {"type": "input_text", "text": "Describe"}]}]},
+    )
+    async for _ in iterator:
+        pass
+    usage: Final = iterator.completed_response.response.usage
+    assert usage is not None
+    assert usage.input_tokens > 0
+    assert usage.output_tokens > 0
+
+
+@pytest.mark.asyncio
 async def test_completed_event_survives_a_failing_usage_estimate():
     """A malformed request input that makes the message transformer raise must not
     break a stream that previously completed: the estimate is best-effort and

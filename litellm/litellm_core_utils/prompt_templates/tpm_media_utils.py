@@ -197,19 +197,31 @@ def _tpm_code_output_media(value: object) -> _TPMMediaProjection:
     return _TPMMediaProjection(_tpm_blank_fields(part, ("url",)), (_tpm_image_part(url),))
 
 
+def _tpm_tool_output(value: object) -> _TPMMediaProjection:
+    part: Final = as_str_mapping(value)
+    if part is None:
+        return _tpm_media_list(value, _tpm_tool_result_media)
+    kind: Final = part.get("type")
+    if kind == "input_audio" and not any(part.get(key) for key in ("input_audio", "audio_url", "file_id")):
+        return _TPMMediaProjection(value)
+    if kind in ("input_image", "image_url", "image", "computer_screenshot"):
+        image: Final = {**part, "type": "input_image"} if kind == "computer_screenshot" else part
+        if not image_part_url(image):
+            return _TPMMediaProjection(value)
+    if kind in ("file", "input_file"):
+        file: Final = as_str_mapping(part.get("file")) or {}
+        if not any(part.get(key) or file.get(key) for key in ("file_id", "file_data", "file_url")):
+            return _TPMMediaProjection(value)
+    return _tpm_tool_result_media(value)
+
+
 def _tpm_input_media(value: object) -> _TPMMediaProjection:
     part: Final = as_str_mapping(value)
     if part is None:
         return _TPMMediaProjection(value)
     kind: Final = part.get("type")
     if isinstance(kind, str) and kind in TOOL_CALL_OUTPUT_ITEM_TYPES and "output" in part:
-        output: Final = part["output"]
-        projection: Final = (
-            _tpm_tool_result_media(output)
-            if as_str_mapping(output) is not None
-            else _tpm_media_list(output, _tpm_tool_result_media)
-        )
-        return _tpm_replace_field(part, "output", projection)
+        return _tpm_replace_field(part, "output", _tpm_tool_output(part["output"]))
     if kind == "code_interpreter_call":
         return _tpm_replace_field(part, "outputs", _tpm_media_list(part.get("outputs"), _tpm_code_output_media))
     result: Final = part.get("result")

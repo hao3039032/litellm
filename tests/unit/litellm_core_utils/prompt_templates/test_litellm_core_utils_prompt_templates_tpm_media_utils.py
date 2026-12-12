@@ -194,6 +194,24 @@ def test_tpm_projection_handles_responses_input_audio_shapes(
 
 
 @pytest.mark.parametrize(
+    "output",
+    [
+        {"type": "input_image", "format": 17},
+        {"type": "image", "status": "unavailable"},
+        {"type": "input_image", "image_url": {"detail": "low"}},
+        {"type": "input_audio", "status": "unavailable"},
+        {"type": "input_file", "format": "audio/wav"},
+        {"type": "file", "file": {"format": "audio/wav"}},
+    ],
+)
+def test_tool_result_json_without_a_media_source_is_not_counted_as_media(output: Mapping[str, object]) -> None:
+    request: Final = [{"type": "function_call_output", "call_id": "call_1", "output": output}]
+    projected, media = split_media_for_tpm(request)
+    assert projected is request
+    assert media == ()
+
+
+@pytest.mark.parametrize(
     "kind", ["function_call_output", "custom_tool_call_output", "computer_call_output", "tool_result"]
 )
 @pytest.mark.parametrize("listed", [False, True])

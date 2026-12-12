@@ -161,6 +161,13 @@ def _registered_deployment(registry: _DeploymentRegistry[_DeploymentT], model: s
     return matches[-1] if matches else None
 
 
+def _has_audio_input_rate(pricing: Mapping[str, object]) -> bool:
+    if pricing.get("input_cost_per_audio_token") is not None:
+        return True
+    tiers: Final = as_object_list(pricing.get("tiered_pricing")) or ()
+    return any((as_str_mapping(tier) or {}).get("input_cost_per_audio_token") is not None for tier in tiers)
+
+
 class _ActivityRow(TypedDict):
     date: str
     api_requests: int
@@ -2546,13 +2553,10 @@ async def calculate_spend(request: SpendCalculateRequest):
                     if llm_router is not None
                     and isinstance(deployment_id, str)
                     and isinstance(_litellm_model_name, str)
-                    and (cost_per_token is not None or _litellm_params.get("input_cost_per_audio_token") is not None)
                     and messages_contain_input_audio_content_blocks(messages)
                     else None
                 )
-                audio_pricing: Final = (
-                    pricing if pricing and pricing.get("input_cost_per_audio_token") is not None else None
-                )
+                audio_pricing: Final = pricing if pricing and _has_audio_input_rate(pricing) else None
                 _cost = completion_cost(
                     model=_litellm_model_name,
                     messages=messages,

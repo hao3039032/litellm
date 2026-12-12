@@ -460,7 +460,9 @@ def test_update_responses_input_with_model_file_ids_remaps_input_audio_file_id()
     assert decoded[0]["content"][0]["file_id"] == raw_id
 
 
-@pytest.mark.parametrize("kind", ["function_call_output", "custom_tool_call_output"])
+@pytest.mark.parametrize(
+    "kind", ["function_call_output", "custom_tool_call_output", "computer_call_output", "tool_result"]
+)
 @pytest.mark.parametrize("listed", [False, True])
 def test_responses_audio_tool_files_are_mapped_without_rewriting_opaque_fields(kind: str, listed: bool) -> None:
     from copy import deepcopy
@@ -481,4 +483,3 @@ def test_responses_audio_tool_files_are_mapped_without_rewriting_opaque_fields(k
     assert mapped[0]["output"] == ([expected_audio] if listed else expected_audio)
     assert mapped[1] == original[1]
     assert items == original
-

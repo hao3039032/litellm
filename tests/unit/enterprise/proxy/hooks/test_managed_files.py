@@ -6,6 +6,7 @@ import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from itertools import product
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -7288,74 +7289,121 @@ async def test_image_edit_naming_64_distinct_files_is_not_rejected_for_size() ->
     assert _REQUEST_KWARGS.validate_python(result)["images"] == data["images"]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "shape", ["chat-user", "chat-tool", "responses-user", "function-list", "function-object", "custom-list"]
-)
-async def test_audio_file_access_is_checked_before_bridge_and_uses_the_deployment_mapping(shape: str) -> None:
-    from copy import deepcopy
-
-    from litellm.completion_extras.litellm_responses_transformation.transformation import (
-        LiteLLMResponsesTransformationHandler,
-    )
-    from litellm.litellm_core_utils.prompt_templates.file_id_utils import update_responses_input_with_model_file_ids
-
+def _audio_owner_row() -> LiteLLM_ManagedFileTable:
     unified: Final = base64.b64encode(
         b"litellm_proxy:audio/wav;unified_id,audio-owner;target_model_names,audio-group;llm_output_file_id,file-embedded"
     ).decode()
-    row: Final = LiteLLM_ManagedFileTable(
+    return LiteLLM_ManagedFileTable(
         unified_file_id=unified,
         model_mappings={"shared-deployment": "file-authorized-audio"},
         flat_model_file_ids=["file-authorized-audio"],
         created_by="audio-owner",
         team_id=None,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("role", "part_type"),
+    [
+        ("user", "file"),
+        ("user", "input_audio"),
+        *product(("tool", "system", "developer", "assistant", "function"), ("input_audio", "input_file", "file")),
+    ],
+)
+async def test_chat_bridge_checks_managed_files_and_sends_the_authorized_id(
+    role: str, part_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from copy import deepcopy
+
+    import litellm
+
+    row: Final = _audio_owner_row()
     managed_files, _ = _managed_files_with_fake_prisma(row)
-    audio: Final = {"type": "input_audio", "file_id": unified}
-    is_chat: Final = shape.startswith("chat-")
-    input_items: Final = (
-        [
-            {
-                "role": "tool" if shape == "chat-tool" else "user",
-                "content": [audio],
-                **({"tool_call_id": "call_audio"} if shape == "chat-tool" else {}),
-            }
-        ]
-        if is_chat or shape == "responses-user"
-        else [
-            {
-                "type": "custom_tool_call_output" if shape == "custom-list" else "function_call_output",
-                "call_id": "call_audio",
-                "output": audio if shape == "function-object" else [audio],
-            }
-        ]
-    )
-    original: Final = deepcopy(input_items)
-    body: Final = {"model": "audio-group", "messages" if is_chat else "input": input_items}
+    reference: Final = {"file_id": row.unified_file_id}
+    part: Final = {"type": part_type, **({"file": reference} if part_type == "file" else reference)}
+    message: Final = {
+        "role": role,
+        "content": [part],
+        **({"tool_call_id": "call_audio"} if role == "tool" else {}),
+        **({"name": "recording"} if role == "function" else {}),
+    }
+    original: Final = deepcopy(message)
+    body: Final = {"model": "audio-group", "messages": [message]}
     with pytest.raises(HTTPException) as denied:
         await managed_files.async_pre_call_hook(
-            user_api_key_dict=UserAPIKeyAuth(user_id="other-user", models=["audio-group"]),
-            cache=DualCache(),
-            data={**body},
-            call_type="acompletion" if is_chat else "aresponses",
+            UserAPIKeyAuth(user_id="other-user", models=["audio-group"]), DualCache(), {**body}, "acompletion"
         )
     assert denied.value.status_code == 403
 
     authorized: Final = {**body}
     await managed_files.async_pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(user_id="audio-owner", models=["audio-group"]),
-        cache=DualCache(),
-        data=authorized,
-        call_type="acompletion" if is_chat else "aresponses",
+        UserAPIKeyAuth(user_id="audio-owner", models=["audio-group"]), DualCache(), authorized, "acompletion"
     )
-    assert authorized["model_file_id_mapping"] == {unified: {"shared-deployment": "file-authorized-audio"}}
-    bridged: Final = (
-        LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(input_items)[0]
-        if is_chat
-        else input_items
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response: Final = {
+        "id": "resp_files",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-6.3-astra",
+        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+    with respx.mock(assert_all_called=True) as transport:
+        upstream: Final = transport.post("https://audio.example.invalid/v1/responses").mock(
+            return_value=httpx.Response(200, json=response)
+        )
+        await litellm.acompletion(
+            **{**authorized, "model": "openai/responses/gpt-6.3-astra"},
+            api_key="test-key",
+            api_base="https://audio.example.invalid/v1",
+            model_info={"id": "shared-deployment"},
+        )
+    wire: Final = json.loads(upstream.calls[0].request.content)["input"][0]
+    assert wire["output" if role == "tool" else "content"] == [
+        {"type": "input_file" if part_type == "file" else part_type, "file_id": "file-authorized-audio"}
+    ]
+    assert message == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "listed"),
+    [
+        ("message", True),
+        *product(
+            ("function_call_output", "custom_tool_call_output", "computer_call_output", "tool_result"), (False, True)
+        ),
+    ],
+)
+async def test_responses_audio_file_access_is_checked_before_mapping(kind: str, listed: bool) -> None:
+    from copy import deepcopy
+
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import update_responses_input_with_model_file_ids
+
+    row: Final = _audio_owner_row()
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    unified: Final = row.unified_file_id
+    audio: Final = {"type": "input_audio", "file_id": unified}
+    input_items: Final = [
+        {"type": kind, "role": "user", "content": [audio]}
+        if kind == "message"
+        else {"type": kind, "call_id": "call_audio", "output": [audio] if listed else audio}
+    ]
+    original: Final = deepcopy(input_items)
+    body: Final = {"model": "audio-group", "input": input_items}
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(
+            UserAPIKeyAuth(user_id="other-user", models=["audio-group"]), DualCache(), {**body}, "aresponses"
+        )
+    assert denied.value.status_code == 403
+    authorized: Final = {**body}
+    await managed_files.async_pre_call_hook(
+        UserAPIKeyAuth(user_id="audio-owner", models=["audio-group"]), DualCache(), authorized, "aresponses"
     )
     mapped: Final = update_responses_input_with_model_file_ids(
-        bridged, "shared-deployment", authorized["model_file_id_mapping"]
+        input_items, "shared-deployment", authorized["model_file_id_mapping"]
     )
     assert "file-authorized-audio" in json.dumps(mapped)
     assert unified not in json.dumps(mapped)

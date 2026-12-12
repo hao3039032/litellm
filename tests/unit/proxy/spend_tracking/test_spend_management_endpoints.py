@@ -8821,6 +8821,52 @@ async def test_spend_calc_model_on_router_messages(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_audio", [False, True])
+async def test_spend_calc_uses_the_deployments_audio_rate_only_for_audio(
+    monkeypatch: pytest.MonkeyPatch, with_audio: bool
+) -> None:
+    import base64
+    import io
+    import wave
+
+    from litellm.litellm_core_utils.audio_utils.utils import estimate_audio_tokens
+
+    model: Final = "openai/test-spend-audio"
+    group: Final = "custom-audio-spend"
+    rates: Final = {"input_cost_per_token": 1e-6, "input_cost_per_audio_token": 1e-3, "output_cost_per_token": 0.0}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {"model": model, "api_key": "test-key", **rates},
+                "model_info": {"id": "custom-audio-spend-deployment"},
+            }
+        ]
+    )
+    monkeypatch.setattr(ps, "llm_router", router)
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(bytes(32000))
+    encoded: Final = base64.b64encode(buffer.getvalue()).decode()
+    audio: Final = {"type": "input_audio", "input_audio": {"data": encoded, "format": "wav"}}
+    text: Final = {"type": "text", "text": "Describe"}
+    text_only: Final = [{"role": "user", "content": [text]}]
+    messages: Final = [{"role": "user", "content": [text, audio]}] if with_audio else text_only
+    result: Final = await spend_management_endpoints.calculate_spend(
+        SpendCalculateRequest(model=group, messages=messages)
+    )
+
+    text_tokens: Final = litellm.token_counter(model=model, messages=text_only)
+    audio_tokens: Final = estimate_audio_tokens(encoded, (model,)) if with_audio else 0
+    assert result["cost"] == pytest.approx(
+        text_tokens * rates["input_cost_per_token"] + audio_tokens * rates["input_cost_per_audio_token"]
+    )
+
+
+@pytest.mark.asyncio
 async def test_spend_calc_using_response():
     cost_obj: Final = await spend_management_endpoints.calculate_spend(
         request=SpendCalculateRequest(

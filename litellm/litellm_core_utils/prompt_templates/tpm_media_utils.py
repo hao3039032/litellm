@@ -6,6 +6,7 @@ from itertools import chain
 from typing import Final, cast  # noqa: TID251  # Existing casts retained unchanged in this pure move
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.types.llms.openai import TOOL_CALL_OUTPUT_ITEM_TYPES
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,10 +202,14 @@ def _tpm_input_media(value: object) -> _TPMMediaProjection:
     if part is None:
         return _TPMMediaProjection(value)
     kind: Final = part.get("type")
-    if kind in ("function_call_output", "custom_tool_call_output"):
-        return _tpm_replace_field(part, "output", _tpm_media_list(part.get("output"), _tpm_tool_result_media))
-    if kind == "computer_call_output":
-        return _tpm_replace_field(part, "output", _tpm_media_leaf(part.get("output")))
+    if isinstance(kind, str) and kind in TOOL_CALL_OUTPUT_ITEM_TYPES and "output" in part:
+        output: Final = part["output"]
+        projection: Final = (
+            _tpm_tool_result_media(output)
+            if as_str_mapping(output) is not None
+            else _tpm_media_list(output, _tpm_tool_result_media)
+        )
+        return _tpm_replace_field(part, "output", projection)
     if kind == "code_interpreter_call":
         return _tpm_replace_field(part, "outputs", _tpm_media_list(part.get("outputs"), _tpm_code_output_media))
     result: Final = part.get("result")

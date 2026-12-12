@@ -121,6 +121,7 @@ from litellm.types.llms.anthropic import AnthropicToolSearchToolRegex, claude_ho
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.llms.bedrock import S3MediaFileObjectFile, S3MediaImageUrlObject
 from litellm.types.llms.openai import (
+    TOOL_CALL_OUTPUT_ITEM_TYPES,
     AllMessageValues,
     ChatCompletionAssistantMessage,
     ChatCompletionAssistantToolCall,
@@ -508,12 +509,14 @@ def _responses_audio_part(item: Mapping[str, object]) -> _ResponsesMediaPart:
         return _validate_responses_media(_AUDIO_PART_ADAPTER, item)
     if "audio_url" in item:
         audio_url: Final = item.get("audio_url")
-        if not isinstance(audio_url, str) or not audio_url.startswith("data:audio/"):
+        if not isinstance(audio_url, str) or not audio_url.startswith("data:"):
             raise _invalid_responses_media_error()
         header, sep, payload = audio_url.partition(",")
         if not sep or not payload or not header.endswith(";base64"):
             raise _invalid_responses_media_error()
         mime: Final = header[5:].split(";", 1)[0].strip().lower()
+        if not mime.startswith("audio/"):
+            raise _invalid_responses_media_error()
         audio_format: Final = _responses_audio_format_str(item.get("format"), mime)
         normalized: Final[dict[str, object]] = {
             "type": "input_audio",
@@ -527,6 +530,8 @@ def _responses_audio_part(item: Mapping[str, object]) -> _ResponsesMediaPart:
             raise _invalid_responses_media_error()
         raw_format: Final = item.get("format")
         file_format: Final = _responses_audio_format_str(raw_format, "") if raw_format is not None else None
+        if file_format == "pcm16" and isinstance(raw_format, Mapping):
+            raise _invalid_responses_media_error()
         file_item: Final[dict[str, object]] = {
             **{key: value for key, value in item.items() if key != "format"},
             **({"format": file_format} if file_format is not None else {}),
@@ -668,9 +673,6 @@ def tool_output_to_chat_content(
         return str(output)
 
 
-TOOL_CALL_OUTPUT_ITEM_TYPES: Final = frozenset(
-    {"function_call_output", "custom_tool_call_output", "computer_call_output", "tool_result"}
-)
 _TOOL_CALL_ITEM_TYPES: Final = frozenset({"function_call", "custom_tool_call"})
 
 

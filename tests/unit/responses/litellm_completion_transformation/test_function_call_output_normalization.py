@@ -317,6 +317,10 @@ def test_only_anthropic_routes_receive_tool_references(
             {"type": "input_audio", "input_audio": {"data": "SUQz", "format": "mp3"}},
         ),
         (
+            {"type": "input_audio", "audio_url": "data:Audio/WAV;base64,UklGRg=="},
+            {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+        ),
+        (
             {"type": "input_audio", "file_id": "file-audio-123"},
             {"type": "file", "file": {"file_id": "file-audio-123"}},
         ),
@@ -345,6 +349,11 @@ def test_responses_input_audio_decodes_audio_url_and_file_id_shapes(
         {"type": "input_audio", "audio_url": "data:audio/wav;base64,AAAA", "format": 42},
         {"type": "input_audio", "file_id": ""},
         {"type": "input_audio", "file_id": 42},
+        {
+            "type": "input_audio",
+            "file_id": "private.wav",
+            "format": {"type": "audio/pcm", "sample_rate": 16000},
+        },
     ],
 )
 def test_malformed_responses_input_audio_still_raises_sanitized_bad_request(bad_audio_part: dict[str, object]) -> None:

@@ -1427,6 +1427,11 @@ class ResponsesAPIBackgroundOptions(TypedDict, total=False):
     continuation_id: ReadOnly[str]
 
 
+TOOL_CALL_OUTPUT_ITEM_TYPES: Final = frozenset(
+    {"function_call_output", "custom_tool_call_output", "computer_call_output", "tool_result"}
+)
+
+
 class ResponsesAPIOptionalRequestParams(TypedDict, total=False):
     """TypedDict for Optional parameters supported by the responses API."""
 

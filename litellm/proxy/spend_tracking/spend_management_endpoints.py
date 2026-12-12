@@ -35,7 +35,7 @@ from litellm.constants import (
     SPEND_CAPTURE_RATE_MAX_RANGE_DAYS,
 )
 from litellm.litellm_core_utils.classifier_logging import classifier_audit_fields, classifier_input_snapshot
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.proxy._types import *
 from litellm.proxy._types import ProviderBudgetResponse, ProviderBudgetResponseObject
 from litellm.proxy.auth.auth_checks import get_key_object
@@ -2503,11 +2503,13 @@ async def calculate_spend(request: SpendCalculateRequest):
     try:
         from litellm import completion_cost
         from litellm.cost_calculator import CostPerToken
+        from litellm.litellm_core_utils.token_counter import messages_contain_input_audio_content_blocks
         from litellm.proxy.proxy_server import llm_router
 
         _cost = None
         if request.model is not None:
-            if request.messages is None:
+            messages: Final = as_object_list(_DECODED_JSON.validate_python(request.messages))
+            if messages is None:
                 raise HTTPException(
                     status_code=400,
                     detail="Bad Request - messages must be provided if 'model' is provided",
@@ -2515,7 +2517,7 @@ async def calculate_spend(request: SpendCalculateRequest):
 
             # check if model in llm_router
             cost_per_token: CostPerToken | None = None
-            _model_in_llm_router: Final = (
+            _model_in_llm_router: Final[_DeploymentEntry | None] = (
                 None if llm_router is None else _registered_deployment(llm_router.registry(), request.model)
             )
 
@@ -2528,7 +2530,7 @@ async def calculate_spend(request: SpendCalculateRequest):
             
             """
             if _model_in_llm_router is not None:
-                _litellm_params: Final = _model_in_llm_router.get("litellm_params")
+                _litellm_params: Final = as_str_mapping(_model_in_llm_router.get("litellm_params")) or {}
                 _litellm_model_name: Final = _litellm_params.get("model")
                 input_cost_per_token: Final = _litellm_params.get("input_cost_per_token")
                 output_cost_per_token: Final = _litellm_params.get("output_cost_per_token")
@@ -2538,13 +2540,27 @@ async def calculate_spend(request: SpendCalculateRequest):
                         output_cost_per_token=output_cost_per_token,
                     )
 
+                deployment_id: Final = (as_str_mapping(_model_in_llm_router.get("model_info")) or {}).get("id")
+                pricing: Final = (
+                    llm_router.registry().deployment_model_info(deployment_id, _litellm_model_name, cached=True)
+                    if llm_router is not None
+                    and isinstance(deployment_id, str)
+                    and isinstance(_litellm_model_name, str)
+                    and (cost_per_token is not None or _litellm_params.get("input_cost_per_audio_token") is not None)
+                    and messages_contain_input_audio_content_blocks(messages)
+                    else None
+                )
+                audio_pricing: Final = (
+                    pricing if pricing and pricing.get("input_cost_per_audio_token") is not None else None
+                )
                 _cost = completion_cost(
                     model=_litellm_model_name,
-                    messages=request.messages,
-                    custom_cost_per_token=cost_per_token,
+                    messages=messages,
+                    custom_cost_per_token=cost_per_token if audio_pricing is None else None,
+                    requested_model_info_override=audio_pricing,
                 )
             else:
-                _cost = completion_cost(model=request.model, messages=request.messages)
+                _cost = completion_cost(model=request.model, messages=messages)
         elif request.completion_response is not None:
             _completion_response: Final = litellm.ModelResponse(**request.completion_response)
             _cost = completion_cost(completion_response=_completion_response)

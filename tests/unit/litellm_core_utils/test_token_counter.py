@@ -4338,4 +4338,3 @@ def test_token_counter_counts_input_audio_blocks_without_raising(model: str, con
     assert chat_audio_tokens == responses_audio_tokens
     assert chat_audio_tokens - text_tokens == estimate_media_block_tokens(audio, (model,), model)
     assert file_id_audio_tokens > 0
-

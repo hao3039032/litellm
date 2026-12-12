@@ -59,6 +59,11 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     extract_file_metadata,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import gemini_media_source
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+    responses_file_id,
+    responses_input_file_ids,
+    responses_input_file_parts,
+)
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
 from litellm.llms.base_llm.files.transformation import BaseFileEndpoints, FileListModelScope
 from litellm.llms.base_llm.managed_resources.isolation import (
@@ -215,15 +220,6 @@ def _chat_message_file_id(part: object, role: str) -> str | None:
     fields: Final = as_str_mapping(part)
     if fields is None:
         return None
-    if fields.get("type") == "input_audio":
-        audio_file_id: Final = fields.get("file_id")
-        if isinstance(audio_file_id, str) and audio_file_id:
-            return audio_file_id
-    if role == "user" and fields.get("type") == "file":
-        file: Final = as_str_mapping(fields.get("file")) or {}
-        file_id: Final = file.get("file_id")
-        if isinstance(file_id, str) and file_id:
-            return file_id
     source: Final = gemini_media_source(fields, prefer_file_id=role == "user")
     if source is None or not source.url.startswith(GEMINI_FILES_API_URI_PREFIXES):
         return None
@@ -251,57 +247,24 @@ def _gemini_assistant_image_file_ids(value: object) -> Iterator[str]:
             yield url
 
 
-def _gemini_responses_input_file_id(fields: Mapping[str, object]) -> str | None:
+def _gemini_responses_input_file_id(fields: Mapping[str, object], role: str) -> str | None:
     from litellm.responses.litellm_completion_transformation.transformation import decode_responses_media
 
     if fields.get("type") == "input_audio":
         return None
-    if fields.get("type") == "input_file" and isinstance(fields.get("file_id"), str) and fields.get("file_id"):
+    if role == "user" and fields.get("type") == "input_file" and responses_file_id(fields) is not None:
         return None  # The standard Responses file ID lookup already covers explicit IDs.
     try:
         part: Final = decode_responses_media(fields)
     except ValidationError:
         return None
-    file_id: Final = _chat_message_file_id(part, "user")
-    return file_id if file_id is not None and file_id.startswith(GEMINI_FILES_API_URI_PREFIXES) else None
+    return _chat_message_file_id(part, role)
 
 
 def _gemini_file_ids_from_responses_input(input_data: object) -> Iterator[str]:
-    from litellm.responses.litellm_completion_transformation.transformation import (
-        TOOL_CALL_OUTPUT_ITEM_TYPES,
-        tool_output_to_chat_content,
-    )
-
-    items: Final = as_object_list(input_data)
-    if items is None:
-        return
-    for item in items:
-        if (fields := as_str_mapping(item)) is None:
-            continue
-        if (file_id := _gemini_responses_input_file_id(fields)) is not None:
+    for role, part in responses_input_file_parts(input_data):
+        if (file_id := _gemini_responses_input_file_id(part, role)) is not None:
             yield file_id
-        if (content := as_object_list(fields.get("content"))) is not None:
-            for content_part in content:
-                if (part_fields := as_str_mapping(content_part)) is not None and (
-                    file_id := _gemini_responses_input_file_id(part_fields)
-                ) is not None:
-                    yield file_id
-        if (
-            not isinstance((item_type := fields.get("type")), str)
-            or item_type not in TOOL_CALL_OUTPUT_ITEM_TYPES
-            or not fields.get("call_id")
-        ):
-            continue
-        try:
-            output = tool_output_to_chat_content(fields.get("output"))
-        except ValidationError:
-            # The Responses adapter reports invalid output on its normal path.
-            continue
-        if isinstance(output, list):
-            for part in output:
-                file_id = _chat_message_file_id(part, "tool")
-                if file_id is not None:
-                    yield file_id
 
 
 _MAX_IMAGE_EDIT_FILE_IDS: Final = 64
@@ -2274,15 +2237,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
     @staticmethod
     def _iter_file_ids_from_messages(messages: Sequence[AllMessageValues]) -> Iterator[str]:
         for message in messages:
-            if not isinstance((role := _keyed_get(message, "role")), str) or role not in (
-                "user",
-                "system",
-                "developer",
-                "assistant",
-                "tool",
-                "function",
-            ):
-                continue
+            raw_role: Final = _keyed_get(message, "role")
+            role: Final = raw_role if isinstance(raw_role, str) else ""
             if role == "assistant":
                 yield from _gemini_assistant_image_file_ids(_keyed_get(message, "images"))
             if not _is_object_iterable(content := _keyed_get(message, "content")) or isinstance(
@@ -2290,12 +2246,14 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             ):
                 continue
             for part in content:
-                if (file_id := _chat_message_file_id(part, _FILE_ACCESS_PART_ROLES.get(role, role))) is not None:
-                    yield file_id
+                direct_id: Final = responses_file_id(as_str_mapping(part) or {})
+                if direct_id is not None:
+                    yield direct_id
+                gemini_id: Final = _chat_message_file_id(part, _FILE_ACCESS_PART_ROLES.get(role, role))
+                if gemini_id is not None and gemini_id != direct_id:
+                    yield gemini_id
 
     def get_file_ids_from_responses_input(self, input: Union[str, List[Dict[str, object]]]) -> List[str]:
-        from litellm.litellm_core_utils.prompt_templates.file_id_utils import responses_input_file_ids
-
         return list(responses_input_file_ids(input))
 
     def get_file_ids_from_responses_tools(self, tools: List[Dict[str, object]]) -> List[str]:

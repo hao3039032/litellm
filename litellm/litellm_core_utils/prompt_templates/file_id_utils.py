@@ -8,8 +8,15 @@ from typing import Final, Protocol, cast  # noqa: TID251  # Existing casts retai
 
 from litellm import verbose_logger
 from litellm.litellm_core_utils.batch_utils import InMemoryFile
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_contains, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    iter_items,
+    json_contains,
+    require_attributes,
+)
 from litellm.types.llms.openai import (
+    TOOL_CALL_OUTPUT_ITEM_TYPES,
     AllMessageValues,
     ChatCompletionFileObject,
 )
@@ -61,74 +68,53 @@ def get_format_from_file_id(file_id: str | None) -> str | None:
         return None
 
 
+def _mapped_chat_file_part(
+    value: object, role: str, model_id: str | None, mapping: Mapping[str, Mapping[str, str]]
+) -> object:
+    part: Final = as_str_mapping(value)
+    file_id: Final = responses_file_id(part) if part is not None else None
+    if part is None or file_id is None:
+        return value
+    mapped: Final = mapping.get(file_id, {}).get(model_id) if model_id is not None else None
+    if role == "user" and part.get("type") == "file":
+        file: Final = as_str_mapping(part.get("file")) or {}
+        media_format: Final = file.get("format", get_format_from_file_id(file_id))
+        return {
+            **part,
+            "file": {
+                **file,
+                "file_id": mapped or _responses_provider_file_id(file_id, None, None),
+                **({"format": media_format} if media_format else {}),
+            },
+        }
+    return _with_provider_file_id(part, mapped) if mapped else value
+
+
+def _mapped_chat_message(
+    message: AllMessageValues, model_id: str | None, mapping: Mapping[str, Mapping[str, str]]
+) -> AllMessageValues:
+    fields: Final = as_str_mapping(message)
+    if fields is None:
+        return message
+    role: Final = fields.get("role")
+    if not isinstance(role, str) or (role != "user" and not mapping):
+        return message
+    content: Final = fields.get("content")
+    parts: Final = tuple(iter_items(fields["content"])) if isinstance(content, tuple) else as_object_list(content)
+    if parts is None:
+        return message
+    mapped: Final = [_mapped_chat_file_part(part, role, model_id, mapping) for part in parts]
+    if all(before is after for before, after in zip(parts, mapped, strict=True)):
+        return message
+    return cast(AllMessageValues, {**fields, "content": mapped})  # cast-ok: only file references change
+
+
 def update_messages_with_model_file_ids(
     messages: list[AllMessageValues],
     model_id: str | None,
     model_file_id_mapping: dict[str, dict[str, str]],
 ) -> list[AllMessageValues]:
-    """
-    Updates messages with model file ids.
-
-    For managed files (unified file IDs), uses model_file_id_mapping if it
-    resolves the id, otherwise decodes the base64-encoded unified file ID
-    and extracts the llm_output_file_id directly. Mirrors the Responses-API
-    sibling `update_responses_input_with_model_file_ids`.
-
-    model_file_id_mapping: Dict[str, Dict[str, str]] = {
-        "litellm_proxy/file_id": {
-            "model_id": "provider_file_id"
-        }
-    }
-    """
-    from litellm.proxy.openai_files_endpoints.common_utils import (
-        convert_b64_uid_to_unified_uid,
-        get_original_file_id,
-        is_base64_encoded_unified_file_id,
-        is_model_embedded_id,
-    )
-
-    for message in messages:
-        if message.get("role") == "user":
-            content = message.get("content")
-            if content:
-                if isinstance(content, str):
-                    continue
-                for c in content:
-                    if not isinstance(c, dict):
-                        # Content list items aren't always dicts. e.g.
-                        # text_completion forwards a token-ids list/list-of-
-                        # lists through this path. Skip non-dict items
-                        # instead of indexing into them.
-                        continue
-                    if c.get("type") == "file":
-                        file_object = cast(ChatCompletionFileObject, c)
-                        file_object_file_field = file_object.get("file")
-                        if not isinstance(file_object_file_field, dict):
-                            # Content block has `type: "file"` but not the
-                            # OpenAI Chat Completions shape (e.g. a LangChain
-                            # v1 standardized file block, or a provider-native
-                            # shape that also uses `type: "file"`). Nothing to
-                            # remap here, so skip instead of crashing.
-                            continue
-                        file_id = file_object_file_field.get("file_id")
-                        format = file_object_file_field.get("format", get_format_from_file_id(file_id))
-
-                        if file_id:
-                            provider_file_id = (
-                                model_file_id_mapping.get(file_id, {}).get(model_id)
-                                if model_file_id_mapping and model_id is not None
-                                else None
-                            )
-                            if not provider_file_id and is_base64_encoded_unified_file_id(file_id):
-                                unified_file_id = convert_b64_uid_to_unified_uid(file_id)
-                                if "llm_output_file_id," in unified_file_id:
-                                    provider_file_id = unified_file_id.split("llm_output_file_id,")[1].split(";")[0]
-                            if not provider_file_id and is_model_embedded_id(file_id):
-                                provider_file_id = get_original_file_id(file_id)
-                            file_object_file_field["file_id"] = provider_file_id or file_id
-                        if format:
-                            file_object_file_field["format"] = format
-    return messages
+    return [_mapped_chat_message(message, model_id, model_file_id_mapping) for message in messages]
 
 
 def responses_file_id(part: Mapping[str, object]) -> str | None:
@@ -140,11 +126,8 @@ def responses_file_id(part: Mapping[str, object]) -> str | None:
 
 
 def _responses_file_container_keys(item: Mapping[str, object]) -> tuple[str, ...]:
-    return (
-        ("content", "output")
-        if item.get("type") in ("function_call_output", "custom_tool_call_output")
-        else ("content",)
-    )
+    kind: Final = item.get("type")
+    return ("content", "output") if isinstance(kind, str) and kind in TOOL_CALL_OUTPUT_ITEM_TYPES else ("content",)
 
 
 def _responses_file_parts_in(value: object) -> Sequence[Mapping[str, object]]:
@@ -154,14 +137,18 @@ def _responses_file_parts_in(value: object) -> Sequence[Mapping[str, object]]:
     return tuple(part for item in as_object_list(value) or () if (part := as_str_mapping(item)) is not None)
 
 
-def responses_input_file_ids(input: object) -> Iterator[str]:
+def responses_input_file_parts(input: object) -> Iterator[tuple[str, Mapping[str, object]]]:
     for item in _responses_file_parts_in(input):
-        if (file_id := responses_file_id(item)) is not None:
-            yield file_id
+        yield "user", item
         for key in _responses_file_container_keys(item):
             for part in _responses_file_parts_in(item.get(key)):
-                if (file_id := responses_file_id(part)) is not None:
-                    yield file_id
+                yield ("tool" if key == "output" else "user"), part
+
+
+def responses_input_file_ids(input: object) -> Iterator[str]:
+    for _, part in responses_input_file_parts(input):
+        if (file_id := responses_file_id(part)) is not None:
+            yield file_id
 
 
 def _responses_provider_file_id(file_id: str, model_id: object, mapping: object) -> object:
@@ -185,7 +172,10 @@ def _mapped_responses_file_part(value: object, model_id: object, mapping: object
     file_id: Final = responses_file_id(part) if part is not None else None
     if part is None or file_id is None:
         return value
-    provider_id: Final = _responses_provider_file_id(file_id, model_id, mapping)
+    return _with_provider_file_id(part, _responses_provider_file_id(file_id, model_id, mapping))
+
+
+def _with_provider_file_id(part: Mapping[str, object], provider_id: object) -> Mapping[str, object]:
     if part.get("type") == "file":
         return {**part, "file": {**(as_str_mapping(part.get("file")) or {}), "file_id": provider_id}}
     return {**part, "file_id": provider_id}

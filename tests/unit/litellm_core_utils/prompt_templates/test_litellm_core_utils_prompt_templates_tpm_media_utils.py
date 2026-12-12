@@ -192,3 +192,15 @@ def test_tpm_projection_handles_responses_input_audio_shapes(
     assert media == (expected_media,)
     assert request == original
 
+
+@pytest.mark.parametrize(
+    "kind", ["function_call_output", "custom_tool_call_output", "computer_call_output", "tool_result"]
+)
+@pytest.mark.parametrize("listed", [False, True])
+def test_audio_tool_output_keeps_payload_out_of_tpm_text(kind: str, listed: bool) -> None:
+    audio: Final = {"type": "input_audio", "audio_url": "data:audio/wav;base64,AUDIO"}
+    item: Final = {"type": kind, "call_id": "call_audio", "output": [audio] if listed else audio}
+    empty: Final = {**audio, "audio_url": ""}
+    projected, media = split_media_for_tpm([item])
+    assert projected == [{**item, "output": [empty] if listed else empty}]
+    assert media == ({"type": "input_audio", "input_audio": {"data": "AUDIO", "format": "wav"}},)

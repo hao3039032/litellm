@@ -5531,4 +5531,3 @@ def test_audio_capable_model_converts_cache_control_to_prompt_cache_breakpoint_o
             ],
         }
     ]
-

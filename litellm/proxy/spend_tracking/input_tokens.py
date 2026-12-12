@@ -107,7 +107,7 @@ def _responses_input_has_media(value: object) -> bool:
 def request_has_input_audio(request_body: Mapping[str, object]) -> bool:
     if messages_contain_input_audio_content_blocks(request_body.get("messages")):
         return True
-    _, media = split_media_for_tpm(request_body.get("input"))
+    _, media = split_media_for_tpm(billable_input_since_newest_compaction(request_body.get("input")))
     return any(block.get("type") == "input_audio" for block in media)
 
 

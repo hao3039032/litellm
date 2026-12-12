@@ -51,6 +51,7 @@ COPY litellm/litellm_core_utils/audio_utils/utils.py /app/.venv/lib/python3.13/s
 COPY litellm/litellm_core_utils/cloud_storage_security.py /app/.venv/lib/python3.13/site-packages/litellm/litellm_core_utils/cloud_storage_security.py
 COPY litellm/proxy/spend_tracking/input_tokens.py /app/.venv/lib/python3.13/site-packages/litellm/proxy/spend_tracking/input_tokens.py
 COPY litellm/proxy/spend_tracking/budget_reservation.py /app/.venv/lib/python3.13/site-packages/litellm/proxy/spend_tracking/budget_reservation.py
+COPY litellm/proxy/spend_tracking/spend_management_endpoints.py /app/.venv/lib/python3.13/site-packages/litellm/proxy/spend_tracking/spend_management_endpoints.py
 COPY litellm/cost_calculator.py /app/.venv/lib/python3.13/site-packages/litellm/cost_calculator.py
 COPY litellm/llms/openai/responses/transformation.py /app/.venv/lib/python3.13/site-packages/litellm/llms/openai/responses/transformation.py
 COPY litellm/responses/litellm_completion_transformation/transformation.py /app/.venv/lib/python3.13/site-packages/litellm/responses/litellm_completion_transformation/transformation.py

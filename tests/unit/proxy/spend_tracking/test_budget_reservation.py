@@ -1615,6 +1615,69 @@ async def test_audio_alias_budget_counts_the_served_model_and_holds_the_audio_ra
     assert floor >= estimate_audio_tokens(wav, (served,)) * rates["input_cost_per_audio_token"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind", ["function_call_output", "custom_tool_call_output", "computer_call_output", "tool_result"]
+)
+async def test_single_audio_tool_output_uses_the_same_audio_rate_as_a_list(kind: str) -> None:
+    group: Final = "tool-audio-budget"
+    rates: Final = {"input_cost_per_token": 1e-6, "input_cost_per_audio_token": 1e-3, "output_cost_per_token": 2e-6}
+    router: Final = Router(
+        model_list=[{
+            "model_name": group,
+            "litellm_params": {"model": "gemini/gemini-audio-budget-test", "api_key": "test-key", **rates},
+            "model_info": {"id": "tool-audio-budget-deployment", "max_input_tokens": 100000, "max_output_tokens": 1000},
+        }]
+    )
+    audio: Final = {"type": "input_audio", "audio_url": f"data:audio/wav;base64,{_wav_base64(4)}"}
+    output: Final = {"type": kind, "call_id": "call_audio", "output": audio}
+    body: Final = {"model": group, "input": [output], "max_output_tokens": 16}
+    listed: Final = {**body, "input": [{**output, "output": [audio]}]}
+    route: Final = "/v1/responses"
+    counts: Final = await count_request_input_tokens(body, route, router, None, json.dumps(body).encode())
+    listed_counts: Final = await count_request_input_tokens(listed, route, router, None, json.dumps(listed).encode())
+    assert counts[group] is not None and listed_counts[group] is not None
+    assert abs(counts[group] - listed_counts[group]) <= 2
+    assert counts[group] < 500
+    assert estimate_request_input_cost(body, route, router, counts) == pytest.approx(
+        counts[group] * rates["input_cost_per_audio_token"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_compacted_audio_does_not_inflate_the_remaining_text_hold_or_input_floor() -> None:
+    rates: Final = {"input_cost_per_token": 1e-6, "input_cost_per_audio_token": 1e-3, "output_cost_per_token": 2e-6}
+    group: Final = "compacted-audio-budget"
+    router: Final = Router(
+        model_list=[{
+            "model_name": group,
+            "litellm_params": {"model": "openai/test-compacted-audio", "api_key": "test-key", **rates},
+            "model_info": {"id": "compacted-audio-deployment", "max_input_tokens": 100000, "max_output_tokens": 1000},
+        }]
+    )
+    earlier: Final = {
+        "role": "user",
+        "content": [{"type": "input_audio", "audio_url": f"data:audio/wav;base64,{_wav_base64(1)}"}],
+    }
+    compacted: Final = {
+        "type": "compaction",
+        "id": "cmp_1",
+        "encrypted_content": json.dumps({"type": "compaction", "content": "Talked about music."}),
+    }
+    turns: Final = [compacted, {"role": "user", "content": "Summarize."}]
+    body: Final = {"model": group, "input": [earlier, *turns], "max_output_tokens": 16}
+    baseline: Final = {**body, "input": turns}
+    route: Final = "/v1/responses"
+    counts: Final = await count_request_input_tokens(body, route, router, None, json.dumps(body).encode())
+    floor: Final = estimate_request_input_cost(body, route, router, counts)
+    assert counts[group] is not None
+    assert floor == pytest.approx(counts[group] * rates["input_cost_per_token"])
+    assert floor == estimate_request_input_cost(baseline, route, router, counts)
+    assert estimate_request_max_cost(body, route, router, counts) == estimate_request_max_cost(
+        baseline, route, router, counts
+    )
+
+
 def _priced_responses_router() -> Router:
     return Router(
         model_list=[

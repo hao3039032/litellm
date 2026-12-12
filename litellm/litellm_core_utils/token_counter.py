@@ -647,14 +647,25 @@ def _block_str_field(block: Mapping[str, object], container: str, field: str) ->
     return value if isinstance(value, str) else None
 
 
+def _input_audio_base64_data(block: Mapping[str, object]) -> str | None:
+    nested: Final = _block_str_field(block, "input_audio", "data")
+    if nested is not None:
+        return nested
+    audio_url: Final = block.get("audio_url")
+    if not isinstance(audio_url, str):
+        return None
+    header_end: Final = audio_url.find(",", 0, 256)
+    if header_end >= 0 and audio_url[:header_end].endswith(";base64"):
+        return audio_url[header_end + 1 :]
+    return None
+
+
 def estimate_media_block_tokens(block: Mapping[str, object], models: Sequence[str], fallback_model: str | None) -> int:
     from litellm.litellm_core_utils.audio_utils.utils import estimate_audio_tokens
 
     match block.get("type"):
         case "input_audio":
-            return estimate_audio_tokens(
-                _block_str_field(block, "input_audio", "data"), models, fallback_model=fallback_model
-            )
+            return estimate_audio_tokens(_input_audio_base64_data(block), models, fallback_model=fallback_model)
         case "file":
             return _media_file_tokens(_block_str_field(block, "file", "file_data") or "", models)
         case _:
@@ -2254,6 +2265,10 @@ def _count_content_list(
                     use_default_image_token_count,
                     pdf_pricing,
                 )
+            elif (audio_block := as_str_mapping(c)) is not None and audio_block.get("type") == "input_audio":
+                from litellm.litellm_core_utils.audio_utils.utils import estimate_audio_tokens
+
+                num_tokens += estimate_audio_tokens(_input_audio_base64_data(audio_block))
             elif (
                 c["type"] in ("tool_use", "tool_result", "search_result") or c["type"] in _ANTHROPIC_SERVER_TOOL_FIELDS
             ):

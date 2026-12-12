@@ -4286,3 +4286,51 @@ def test_custom_tokenizer_counts_are_not_memoized():
 
     assert counts == (len(_MEMOIZED_TEXT), len(_MEMOIZED_TEXT))
     assert encoder.calls == 2
+
+
+def test_token_counter_counts_input_audio_blocks_without_raising():
+    import base64
+    import io
+    import wave
+
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 16000)
+    wav_b64: Final = base64.b64encode(buffer.getvalue()).decode("ascii")
+
+    chat_audio_tokens: Final = token_counter_new(
+        model="gpt-6.3-astra",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}},
+                    {"type": "text", "text": "Describe"},
+                ],
+            }
+        ],
+    )
+    responses_audio_tokens: Final = token_counter_new(
+        model="gpt-6.3-astra",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "audio_url": f"data:audio/wav;base64,{wav_b64}"},
+                    {"type": "text", "text": "Describe"},
+                ],
+            }
+        ],
+    )
+    file_id_audio_tokens: Final = token_counter_new(
+        model="gpt-6.3-astra",
+        messages=[{"role": "user", "content": [{"type": "input_audio", "file_id": "file-audio-1"}]}],
+    )
+
+    assert chat_audio_tokens == responses_audio_tokens
+    assert 10 <= responses_audio_tokens < 200
+    assert file_id_audio_tokens > 0
+

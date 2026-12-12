@@ -2111,8 +2111,13 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                         result.append(converted)
                         verbose_logger.debug("Chat provider:   image_url -> %s", converted)
                     elif original_type == "input_audio":
+                        audio_part: Final[Mapping[str, object]] = (
+                            {key: value for key, value in item.items() if key != "prompt_cache_breakpoint"}
+                            if "input_audio" not in item and ("audio_url" in item or "file_id" in item)
+                            else {"type": "input_audio", "input_audio": item.get("input_audio")}
+                        )
                         converted = with_prompt_cache_breakpoint(
-                            {"type": "input_audio", "input_audio": item.get("input_audio")},
+                            audio_part,
                             _bridged_prompt_cache_breakpoint(
                                 item.get("prompt_cache_breakpoint"), drop_params, target_trims_breakpoints
                             ),

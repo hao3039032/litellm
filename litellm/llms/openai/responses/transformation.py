@@ -118,6 +118,9 @@ _PROVIDERS_REPLAYING_ONLY_THEIR_OWN_REASONING: Final = frozenset(
 )
 _ROLES_READING_PROMPT_CACHE_BREAKPOINTS: Final = frozenset({"system", "developer", "user"})
 _PART_TYPES_READING_PROMPT_CACHE_BREAKPOINTS: Final = frozenset({"input_text", "input_image", "input_file"})
+_PART_TYPES_READING_PROMPT_CACHE_BREAKPOINTS_WITH_AUDIO: Final = (
+    _PART_TYPES_READING_PROMPT_CACHE_BREAKPOINTS | frozenset({"input_audio"})
+)
 _INPUT_PART_LIST_KEYS: Final = frozenset({"content", "output"})
 _COMPACT_TRACKING_PARAMS: Final = frozenset({"metadata", "user"})
 _COMPACT_REJECTED_PARAMS: Final = frozenset(
@@ -222,21 +225,28 @@ def _provider_name(provider: LlmProviders | str) -> str:
 _BreakpointFor: TypeAlias = Callable[[object], PromptCacheBreakpoint]
 
 
-def _item_with_prompt_cache_breakpoints(item: object, breakpoint_for: _BreakpointFor) -> object:
+def _item_with_prompt_cache_breakpoints(
+    item: object,
+    breakpoint_for: _BreakpointFor,
+    reading_part_types: frozenset[str] = _PART_TYPES_READING_PROMPT_CACHE_BREAKPOINTS,
+) -> object:
     """Marks on assistant output and on tools are left for the strip that follows: OpenAI writes no cache there."""
     try:
         fields: Final = _INPUT_ITEM.validate_python(item)
     except ValidationError:
         return item
     if fields.get("type") == "function_call_output":
-        return _with_prompt_cache_breakpoints_under(fields, "output", breakpoint_for)
+        return _with_prompt_cache_breakpoints_under(fields, "output", breakpoint_for, reading_part_types)
     if fields.get("type", "message") == "message" and fields.get("role") in _ROLES_READING_PROMPT_CACHE_BREAKPOINTS:
-        return _with_prompt_cache_breakpoints_under(fields, "content", breakpoint_for)
+        return _with_prompt_cache_breakpoints_under(fields, "content", breakpoint_for, reading_part_types)
     return item
 
 
 def _with_prompt_cache_breakpoints_under(
-    item: Mapping[str, object], key: str, breakpoint_for: _BreakpointFor
+    item: Mapping[str, object],
+    key: str,
+    breakpoint_for: _BreakpointFor,
+    reading_part_types: frozenset[str] = _PART_TYPES_READING_PROMPT_CACHE_BREAKPOINTS,
 ) -> Mapping[str, object]:
     value: Final = item.get(key)
     item_mark: Final = item.get("cache_control")
@@ -253,26 +263,34 @@ def _with_prompt_cache_breakpoints_under(
         parts: Final = _CONTENT_PARTS.validate_python(value)
     except ValidationError:
         return item
-    swapped_parts: Final = tuple(_part_with_prompt_cache_breakpoint(part, breakpoint_for) for part in parts)
-    return {**unmarked_item, key: list(_with_breakpoint_on_last_reading_part(swapped_parts, item_mark, breakpoint_for))}
+    swapped_parts: Final = tuple(
+        _part_with_prompt_cache_breakpoint(part, breakpoint_for, reading_part_types) for part in parts
+    )
+    return {
+        **unmarked_item,
+        key: list(_with_breakpoint_on_last_reading_part(swapped_parts, item_mark, breakpoint_for, reading_part_types)),
+    }
 
 
 def _part_with_prompt_cache_breakpoint(
-    part: Mapping[str, object], breakpoint_for: _BreakpointFor
+    part: Mapping[str, object],
+    breakpoint_for: _BreakpointFor,
+    reading_part_types: frozenset[str] = _PART_TYPES_READING_PROMPT_CACHE_BREAKPOINTS,
 ) -> Mapping[str, object]:
-    if part.get("type") not in _PART_TYPES_READING_PROMPT_CACHE_BREAKPOINTS:
+    if part.get("type") not in reading_part_types:
         return part
     return cache_control_as_prompt_cache_breakpoint(part, breakpoint_for)
 
 
 def _with_breakpoint_on_last_reading_part(
-    parts: Sequence[Mapping[str, object]], item_mark: object, breakpoint_for: _BreakpointFor
+    parts: Sequence[Mapping[str, object]],
+    item_mark: object,
+    breakpoint_for: _BreakpointFor,
+    reading_part_types: frozenset[str] = _PART_TYPES_READING_PROMPT_CACHE_BREAKPOINTS,
 ) -> Sequence[Mapping[str, object]]:
     if item_mark is None:
         return parts
-    reading_indexes: Final = [
-        index for index, part in enumerate(parts) if part.get("type") in _PART_TYPES_READING_PROMPT_CACHE_BREAKPOINTS
-    ]
+    reading_indexes: Final = [index for index, part in enumerate(parts) if part.get("type") in reading_part_types]
     if not reading_indexes:
         return parts
     last: Final = reading_indexes[-1]
@@ -805,9 +823,12 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             if maps_anthropic_tool_search
             else tools
         )
+        reading_part_types: Final = self._part_types_reading_prompt_cache_breakpoints(model, litellm_params)
         stripped_input, stripped_tools = self.remove_cache_control_flag_from_input_and_tools(
             model=model,
-            input=self._replayable_input(marker_safe_input, reads_breakpoints, maps_anthropic_tool_search),
+            input=self._replayable_input(
+                marker_safe_input, reads_breakpoints, maps_anthropic_tool_search, reading_part_types
+            ),
             tools=mapped_tools,
         )
         object_schema_tools: Final = self._tools_with_object_parameters(model=model, tools=stripped_tools)
@@ -816,11 +837,31 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         )
         return self._drop_foreign_tool_call_item_ids(stripped_input), sanitized_tools
 
+    def _part_types_reading_prompt_cache_breakpoints(
+        self, model: str, litellm_params: GenericLiteLLMParams
+    ) -> frozenset[str]:
+        model_info: Final = deployment_model_info(litellm_params)
+        declared: Final = model_info.get("supports_audio_input") if model_info is not None else None
+        supports_audio: Final = (
+            declared
+            if isinstance(declared, bool)
+            else litellm.supports_audio_input(model=model, custom_llm_provider=_provider_name(self.custom_llm_provider))
+        )
+        return (
+            _PART_TYPES_READING_PROMPT_CACHE_BREAKPOINTS_WITH_AUDIO
+            if supports_audio
+            else _PART_TYPES_READING_PROMPT_CACHE_BREAKPOINTS
+        )
+
     def _replayable_input(
-        self, input: str | ResponseInputParam, reads_breakpoints: bool, maps_anthropic_tool_search: bool
+        self,
+        input: str | ResponseInputParam,
+        reads_breakpoints: bool,
+        maps_anthropic_tool_search: bool,
+        reading_part_types: frozenset[str] = _PART_TYPES_READING_PROMPT_CACHE_BREAKPOINTS,
     ) -> str | ResponseInputParam:
         marked_input: Final = (
-            self._input_with_prompt_cache_breakpoints(input, self._cache_control_breakpoint_for())
+            self._input_with_prompt_cache_breakpoints(input, self._cache_control_breakpoint_for(), reading_part_types)
             if reads_breakpoints
             else input
         )
@@ -902,11 +943,15 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
 
     @staticmethod
     def _input_with_prompt_cache_breakpoints(
-        input: str | ResponseInputParam, breakpoint_for: _BreakpointFor
+        input: str | ResponseInputParam,
+        breakpoint_for: _BreakpointFor,
+        reading_part_types: frozenset[str] = _PART_TYPES_READING_PROMPT_CACHE_BREAKPOINTS,
     ) -> str | ResponseInputParam:
         if not isinstance(input, list):
             return input
-        marked_items: Final = [_item_with_prompt_cache_breakpoints(item, breakpoint_for) for item in input]
+        marked_items: Final = [
+            _item_with_prompt_cache_breakpoints(item, breakpoint_for, reading_part_types) for item in input
+        ]
         return cast("ResponseInputParam", marked_items)  # cast-ok: items keep their shape, marks renamed in place
 
     def _tools_with_object_parameters(

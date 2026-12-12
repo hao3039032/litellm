@@ -144,3 +144,47 @@ def test_embedding_media_split_holds_at_most_one_copy_of_a_large_payload(mime: s
 
     assert media
     assert peak < 1.5 * len(uri)
+
+
+@pytest.mark.parametrize(
+    ("part", "expected_projected", "expected_media"),
+    [
+        (
+            {"type": "input_audio", "audio_url": "data:audio/wav;base64,AUDIO"},
+            {"type": "input_audio", "audio_url": ""},
+            {"type": "input_audio", "input_audio": {"data": "AUDIO", "format": "wav"}},
+        ),
+        (
+            {
+                "type": "input_audio",
+                "audio_url": "data:audio/pcm;base64,PCMDATA",
+                "format": {"type": "audio/pcm", "sample_rate": 16000},
+            },
+            {
+                "type": "input_audio",
+                "audio_url": "",
+                "format": {"type": "audio/pcm", "sample_rate": 16000},
+            },
+            {"type": "input_audio", "input_audio": {"data": "PCMDATA", "format": "pcm"}},
+        ),
+        (
+            {"type": "input_audio", "file_id": "file-audio-123"},
+            {"type": "input_audio", "file_id": "file-audio-123"},
+            {"type": "input_audio", "input_audio": {"data": "", "format": ""}},
+        ),
+    ],
+)
+def test_tpm_projection_handles_responses_input_audio_shapes(
+    part: Mapping[str, object],
+    expected_projected: Mapping[str, object],
+    expected_media: Mapping[str, object],
+) -> None:
+    request: Final = [{"role": "user", "content": [part, {"type": "input_text", "text": "describe"}]}]
+    original: Final = copy.deepcopy(request)
+
+    projected, media = split_media_for_tpm(request)
+
+    assert projected == [{"role": "user", "content": [expected_projected, {"type": "input_text", "text": "describe"}]}]
+    assert media == (expected_media,)
+    assert request == original
+

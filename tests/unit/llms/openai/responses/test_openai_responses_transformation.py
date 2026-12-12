@@ -5476,3 +5476,37 @@ def test_a_system_first_openai_compatible_deployment_sends_sanitized_tools_besid
     )
 
     assert (request["instructions"], request["tools"]) == ("Answer in one word.\n\nReply in French.", [lookup_capital])
+
+
+def test_audio_capable_model_converts_cache_control_to_prompt_cache_breakpoint_on_input_audio() -> None:
+    audio_part: Final = {
+        "type": "input_audio",
+        "audio_url": "data:audio/wav;base64,UklGRg==",
+        "cache_control": {"type": "ephemeral"},
+    }
+    audio_deployment: Final = GenericLiteLLMParams(
+        api_base="https://api.openai.com/v1",
+        model_info={"supports_audio_input": True, "supports_prompt_cache_breakpoint": True},
+    )
+    result: Final = OpenAIResponsesAPIConfig().transform_responses_api_request(
+        model="gpt-6.3-astra",
+        input=[{"role": "user", "content": [audio_part, {"type": "input_text", "text": "Summarize"}]}],
+        response_api_optional_request_params={"prompt_cache_options": {"mode": "explicit"}},
+        litellm_params=audio_deployment,
+        headers={},
+    )
+
+    assert result["input"] == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_audio",
+                    "audio_url": "data:audio/wav;base64,UklGRg==",
+                    "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT,
+                },
+                {"type": "input_text", "text": "Summarize"},
+            ],
+        }
+    ]
+

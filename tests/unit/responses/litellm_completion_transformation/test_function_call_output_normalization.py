@@ -307,3 +307,56 @@ def test_only_anthropic_routes_receive_tool_references(
     )
 
     assert [message["content"] for message in request["messages"] if message["role"] == "tool"] == [expected_content]
+
+
+@pytest.mark.parametrize(
+    ("audio_part", "expected_part"),
+    [
+        (
+            {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,SUQz"},
+            {"type": "input_audio", "input_audio": {"data": "SUQz", "format": "mp3"}},
+        ),
+        (
+            {
+                "type": "input_audio",
+                "audio_url": "data:audio/pcm;base64,AAAA",
+                "format": {"type": "audio/pcm", "sample_rate": 16000},
+            },
+            {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "pcm16"}},
+        ),
+        (
+            {"type": "input_audio", "file_id": "file-audio-123"},
+            {"type": "file", "file": {"file_id": "file-audio-123"}},
+        ),
+    ],
+)
+def test_responses_input_audio_decodes_audio_url_and_file_id_shapes(
+    audio_part: dict[str, object], expected_part: dict[str, object]
+) -> None:
+    messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+        input=[{"role": "user", "content": [audio_part, {"type": "input_text", "text": "Listen"}]}],
+        responses_api_request={},
+    )
+
+    assert messages[0]["content"] == [expected_part, {"type": "text", "text": "Listen"}]
+
+
+@pytest.mark.parametrize(
+    "bad_audio_part",
+    [
+        {"type": "input_audio", "audio_url": ""},
+        {"type": "input_audio", "audio_url": 42},
+        {"type": "input_audio", "audio_url": "data:audio/wav;base64,"},
+        {"type": "input_audio", "audio_url": "data:audio/wav;base64,AAAA", "format": 42},
+        {"type": "input_audio", "file_id": ""},
+        {"type": "input_audio", "file_id": 42},
+    ],
+)
+def test_malformed_responses_input_audio_still_raises_sanitized_bad_request(bad_audio_part: dict[str, object]) -> None:
+    with pytest.raises(BadRequestError, match="Invalid Responses media content") as error:
+        LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[{"role": "user", "content": [bad_audio_part]}],
+            responses_api_request={},
+        )
+    assert error.value.status_code == 400
+

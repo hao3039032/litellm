@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.deployment_pricing import (
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_media_for_tpm
 from litellm.litellm_core_utils.token_counter import (
     deployment_openai_model,
+    estimate_media_block_tokens,
     pdf_page_pricing,
     reads_pdf_pages,
     unresolved_tokenizer_model,
@@ -94,6 +95,13 @@ def _approximate_input_size(request_body: Mapping[str, object]) -> int:
     return sum(len(str(request_body.get(field, ""))) for field in _INPUT_SIZE_FIELDS)
 
 
+def _responses_input_has_media(value: object) -> bool:
+    if not isinstance(value, list):
+        return False
+    _, media = split_media_for_tpm(value)
+    return bool(media)
+
+
 async def count_input_tokens(
     request_body: dict[str, object],
     raw_body: bytes | None,
@@ -107,7 +115,10 @@ async def count_input_tokens(
         (model, rust_tokenizer(model)) for model in models
     )
     groups: Final[tuple[RustTokenizer | None, ...]] = tuple(dict.fromkeys(tokenizer for _, tokenizer in tokenizers))
-    counted_raw_body: Final = None if holds_compaction_summary(request_body.get("input")) else raw_body
+    raw_input: Final = request_body.get("input")
+    counted_raw_body: Final = (
+        None if holds_compaction_summary(raw_input) or _responses_input_has_media(raw_input) else raw_body
+    )
     group_counts: Final = [
         await _count_group(
             request_body=request_body,
@@ -286,9 +297,17 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
         if "prompt" in request_body:
             return _count_text_tokens(model=model, text=request_body.get("prompt"))
         if "input" in request_body:
-            return _count_text_tokens(
-                model=model, text=billable_input_since_newest_compaction(request_body.get("input"))
-            )
+            billable: Final[object] = billable_input_since_newest_compaction(request_body.get("input"))
+            billable_items: Final = as_object_list(billable)
+            if billable_items is not None:
+                projected, media = split_media_for_tpm(billable_items)
+                if media:
+                    media_models: Final = tuple(served_models) or (model,)
+                    media_tokens: Final = sum(
+                        estimate_media_block_tokens(block, media_models, model) for block in media
+                    )
+                    return _count_text_tokens(model=model, text=projected) + media_tokens
+            return _count_text_tokens(model=model, text=billable)
         if "query" in request_body or "documents" in request_body:
             query_tokens: Final = _count_text_tokens(model=model, text=request_body.get("query"))
             document_tokens: Final = _count_text_tokens(

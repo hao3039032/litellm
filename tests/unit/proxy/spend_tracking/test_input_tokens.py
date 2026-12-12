@@ -687,3 +687,39 @@ async def test_a_gemini_body_with_a_raw_body_is_counted_in_python_when_rust_decl
 
     assert counts == {GEMINI_MODEL: count_input_tokens_for_model(request_body=request_body, model=GEMINI_MODEL)}
     assert counts[GEMINI_MODEL] > 0
+
+
+@pytest.mark.asyncio
+async def test_responses_input_audio_data_url_is_counted_as_audio_not_base64_text() -> None:
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 32000)
+    wav_b64: Final = base64.b64encode(buffer.getvalue()).decode("ascii")
+    request_body: Final[dict[str, object]] = {
+        "model": "gpt-6.3-astra",
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "audio_url": f"data:audio/wav;base64,{wav_b64}"},
+                    {"type": "input_text", "text": "What do you hear?"},
+                ],
+            }
+        ],
+    }
+
+    counts: Final = await count_input_tokens(
+        request_body=request_body,
+        raw_body=json.dumps(request_body).encode(),
+        models=("gpt-6.3-astra",),
+        served_models=("gpt-6.3-astra",),
+    )
+
+    assert counts["gpt-6.3-astra"] == count_input_tokens_for_model(
+        request_body=request_body, model="gpt-6.3-astra", served_models=("gpt-6.3-astra",)
+    )
+    assert 10 <= counts["gpt-6.3-astra"] < 500
+

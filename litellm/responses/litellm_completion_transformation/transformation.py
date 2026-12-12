@@ -435,14 +435,94 @@ def _responses_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
     )
 
 
+_AUDIO_MIME_TO_FORMAT: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "audio/mpeg": "mp3",
+        "audio/mp3": "mp3",
+        "audio/wav": "wav",
+        "audio/x-wav": "wav",
+        "audio/wave": "wav",
+        "audio/mp4": "m4a",
+        "audio/x-m4a": "m4a",
+        "audio/m4a": "m4a",
+        "audio/webm": "webm",
+        "audio/ogg": "ogg",
+        "audio/flac": "flac",
+        "audio/pcm": "pcm16",
+        "audio/l16": "pcm16",
+    }
+)
+
+
+def _invalid_responses_media_error() -> "litellm.BadRequestError":
+    return litellm.BadRequestError(
+        message="Invalid Responses media content: check the fields of the image, audio, or file part.",
+        model="",
+        llm_provider="",
+    )
+
+
+def _responses_audio_format_str(raw_format: object, mime: str) -> str:
+    if raw_format is not None:
+        if isinstance(raw_format, str) and raw_format.strip():
+            declared: Final = raw_format.strip().lower()
+            return _AUDIO_MIME_TO_FORMAT.get(declared, declared.removeprefix("audio/"))
+        if isinstance(raw_format, Mapping):
+            raw_type: Final = raw_format.get("type")
+            if isinstance(raw_type, str) and raw_type.strip():
+                declared_type: Final = raw_type.strip().lower()
+                return _AUDIO_MIME_TO_FORMAT.get(declared_type, declared_type.removeprefix("audio/"))
+        raise _invalid_responses_media_error()
+    if mime:
+        return _AUDIO_MIME_TO_FORMAT.get(mime, mime.removeprefix("audio/"))
+    return "wav"
+
+
+def _responses_audio_part(item: Mapping[str, object]) -> _ResponsesMediaPart:
+    if "input_audio" in item:
+        return _validate_responses_media(_AUDIO_PART_ADAPTER, item)
+    if "audio_url" in item:
+        audio_url: Final = item.get("audio_url")
+        if not isinstance(audio_url, str) or not audio_url.strip():
+            raise _invalid_responses_media_error()
+        if audio_url.startswith("data:"):
+            header, sep, payload = audio_url.partition(",")
+            if not sep or not payload:
+                raise _invalid_responses_media_error()
+            mime: Final = header[5:].split(";", 1)[0].strip().lower()
+            data: Final = payload
+        else:
+            mime = ""
+            data = audio_url
+        audio_format: Final = _responses_audio_format_str(item.get("format"), mime)
+        normalized: Final[dict[str, object]] = {
+            "type": "input_audio",
+            "input_audio": {"data": data, "format": audio_format},
+            **({"cache_control": item["cache_control"]} if "cache_control" in item else {}),
+        }
+        return _validate_responses_media(_AUDIO_PART_ADAPTER, normalized)
+    if "file_id" in item:
+        file_id: Final = item.get("file_id")
+        if not isinstance(file_id, str) or not file_id.strip():
+            raise _invalid_responses_media_error()
+        raw_format: Final = item.get("format")
+        file_format: Final = _responses_audio_format_str(raw_format, "") if raw_format is not None else None
+        file_item: Final[dict[str, object]] = {
+            **{key: value for key, value in item.items() if key != "format"},
+            **({"format": file_format} if file_format is not None else {}),
+        }
+        return _responses_file_part(file_item)
+    return _validate_responses_media(_AUDIO_PART_ADAPTER, item)
+
+
 def decode_responses_media(item: Mapping[str, object]) -> _ResponsesMediaPart | None:
     kind: Final = item.get("type")
     if kind in ("input_image", "image_url", "computer_screenshot") and any(key in item for key in ("image_url", "url")):
         image: Final = _responses_image_part(item)
         image_url: Final = image["image_url"]
         return image if (image_url if isinstance(image_url, str) else image_url["url"]) else None
-    if kind == "input_audio" and "input_audio" in item:
-        return _validate_responses_media(_AUDIO_PART_ADAPTER, item)
+    if kind == "input_audio" and any(key in item for key in ("input_audio", "audio_url", "file_id")):
+        return _responses_audio_part(item)
     if kind in ("input_file", "file"):
         nested: Final = item.get("file")
         declared: Final = any(
@@ -3180,7 +3260,7 @@ class LiteLLMCompletionResponsesConfig:
         if part_type == "input_file":
             return dict(_responses_file_part(fields))
         if part_type == "input_audio":
-            return dict(_validate_responses_media(_AUDIO_PART_ADAPTER, fields))
+            return dict(_responses_audio_part(fields))
         if part_type == "refusal":
             refusal: Final = fields.get("refusal")
             return dict(OpenAIChatCompletionTextObject(type="text", text=refusal)) if isinstance(refusal, str) else None

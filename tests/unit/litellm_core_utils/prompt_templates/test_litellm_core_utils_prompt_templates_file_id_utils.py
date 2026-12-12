@@ -1,4 +1,5 @@
 import os
+from typing import Final
 
 import pytest
 
@@ -6,6 +7,7 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     get_file_ids_from_messages,
     get_format_from_file_id,
     update_messages_with_model_file_ids,
+    update_responses_input_with_model_file_ids,
 )
 
 
@@ -434,3 +436,26 @@ def test_update_messages_xlitellm_decode_does_not_override_mapping():
     updated = update_messages_with_model_file_ids(messages, "model-A", mapping)
 
     assert updated[0]["content"][0]["file"]["file_id"] == "provider-explicit-id"
+
+
+def test_update_responses_input_with_model_file_ids_remaps_input_audio_file_id():
+    raw_id: Final = "file-AudioRemap123"
+    encoded_id: Final = _xlitellm_encoded(raw_id, "gpt-6.3-astra")
+    input_items: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_audio", "file_id": encoded_id},
+                {"type": "input_text", "text": "Transcribe"},
+            ],
+        }
+    ]
+
+    mapped: Final = update_responses_input_with_model_file_ids(
+        input_items, "model-A", {encoded_id: {"model-A": "file-openai-audio-99"}}
+    )
+    decoded: Final = update_responses_input_with_model_file_ids(input_items, None, None)
+
+    assert mapped[0]["content"][0]["file_id"] == "file-openai-audio-99"
+    assert decoded[0]["content"][0]["file_id"] == raw_id
+

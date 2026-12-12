@@ -2309,17 +2309,17 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             if not isinstance(item, dict):
                 continue
 
-            # Check for direct input_file type
-            if item.get("type") == "input_file":
+            # Check for direct input_file / input_audio type
+            if item.get("type") in ("input_file", "input_audio"):
                 file_id = item.get("file_id")
                 if isinstance(file_id, str) and file_id:
                     file_ids.append(file_id)
 
-            # Check for input_file in content array
+            # Check for input_file / input_audio in content array
             content = item.get("content")
             if isinstance(content, list):
                 for content_item in content:
-                    if isinstance(content_item, dict) and content_item.get("type") == "input_file":
+                    if isinstance(content_item, dict) and content_item.get("type") in ("input_file", "input_audio"):
                         file_id = content_item.get("file_id")
                         if isinstance(file_id, str) and file_id:
                             file_ids.append(file_id)

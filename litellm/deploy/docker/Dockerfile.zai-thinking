@@ -43,6 +43,17 @@ COPY litellm/google_genai/adapters/handler.py /app/.venv/lib/python3.13/site-pac
 COPY litellm/types/google_genai/adapters.py /app/.venv/lib/python3.13/site-packages/litellm/types/google_genai/adapters.py
 COPY litellm/llms/gemini/interactions/transformation.py /app/.venv/lib/python3.13/site-packages/litellm/llms/gemini/interactions/transformation.py
 
+COPY litellm/model_prices_and_context_window_backup.json /app/.venv/lib/python3.13/site-packages/litellm/model_prices_and_context_window_backup.json
+COPY litellm/litellm_core_utils/prompt_templates/tpm_media_utils.py /app/.venv/lib/python3.13/site-packages/litellm/litellm_core_utils/prompt_templates/tpm_media_utils.py
+COPY litellm/litellm_core_utils/prompt_templates/file_id_utils.py /app/.venv/lib/python3.13/site-packages/litellm/litellm_core_utils/prompt_templates/file_id_utils.py
+COPY litellm/litellm_core_utils/token_counter.py /app/.venv/lib/python3.13/site-packages/litellm/litellm_core_utils/token_counter.py
+COPY litellm/litellm_core_utils/cloud_storage_security.py /app/.venv/lib/python3.13/site-packages/litellm/litellm_core_utils/cloud_storage_security.py
+COPY litellm/proxy/spend_tracking/input_tokens.py /app/.venv/lib/python3.13/site-packages/litellm/proxy/spend_tracking/input_tokens.py
+COPY litellm/llms/openai/responses/transformation.py /app/.venv/lib/python3.13/site-packages/litellm/llms/openai/responses/transformation.py
+COPY litellm/responses/litellm_completion_transformation/transformation.py /app/.venv/lib/python3.13/site-packages/litellm/responses/litellm_completion_transformation/transformation.py
+COPY litellm/completion_extras/litellm_responses_transformation/transformation.py /app/.venv/lib/python3.13/site-packages/litellm/completion_extras/litellm_responses_transformation/transformation.py
+COPY litellm/enterprise/litellm_enterprise/proxy/hooks/managed_files.py /app/.venv/lib/python3.13/site-packages/litellm/enterprise/litellm_enterprise/proxy/hooks/managed_files.py
+
 USER 65532:65532
 
 LABEL org.opencontainers.image.title="litellm (zai/glm thinking patch)"

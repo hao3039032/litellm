@@ -202,13 +202,33 @@ def test_tpm_projection_handles_responses_input_audio_shapes(
         {"type": "input_audio", "status": "unavailable"},
         {"type": "input_file", "format": "audio/wav"},
         {"type": "file", "file": {"format": "audio/wav"}},
+        {"type": "computer_screenshot", "file_id": "  "},
+        {"type": "tool_result", "content": [{"type": "input_audio", "status": "unavailable"}]},
+        {"type": "tool_result", "content": [{"type": "input_audio", "file_id": "file-opaque"}]},
     ],
 )
-def test_tool_result_json_without_a_media_source_is_not_counted_as_media(output: Mapping[str, object]) -> None:
-    request: Final = [{"type": "function_call_output", "call_id": "call_1", "output": output}]
+@pytest.mark.parametrize("listed", [False, True])
+def test_tool_result_json_without_a_media_source_is_not_counted_as_media(
+    output: Mapping[str, object], listed: bool
+) -> None:
+    request: Final = [{"type": "function_call_output", "call_id": "call_1", "output": [output] if listed else output}]
     projected, media = split_media_for_tpm(request)
     assert projected is request
     assert media == ()
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_file_backed_computer_screenshot_retains_the_image_estimate(listed: bool) -> None:
+    from litellm.litellm_core_utils.token_counter import estimate_media_block_tokens
+
+    screenshot: Final = {"type": "computer_screenshot", "file_id": "file-screen"}
+    output: Final = [screenshot, {"type": "input_audio", "status": "unavailable"}] if listed else screenshot
+    request: Final = [{"type": "computer_call_output", "call_id": "call_1", "output": output}]
+    projected, media = split_media_for_tpm(request)
+    assert projected == request
+    assert len(media) == 1
+    assert media[0]["type"] == "image_url"
+    assert estimate_media_block_tokens(media[0], ("gpt-6.3-astra",), None) > 0
 
 
 @pytest.mark.parametrize(

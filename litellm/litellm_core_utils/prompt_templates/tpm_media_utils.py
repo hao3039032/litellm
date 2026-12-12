@@ -197,22 +197,32 @@ def _tpm_code_output_media(value: object) -> _TPMMediaProjection:
     return _TPMMediaProjection(_tpm_blank_fields(part, ("url",)), (_tpm_image_part(url),))
 
 
-def _tpm_tool_output(value: object) -> _TPMMediaProjection:
+def _tpm_tool_output_part(value: object) -> _TPMMediaProjection:
     part: Final = as_str_mapping(value)
     if part is None:
-        return _tpm_media_list(value, _tpm_tool_result_media)
-    kind: Final = part.get("type")
-    if kind == "input_audio" and not any(part.get(key) for key in ("input_audio", "audio_url", "file_id")):
         return _TPMMediaProjection(value)
+    kind: Final = part.get("type")
+    file_id: Final = part.get("file_id")
+    has_file_id: Final = isinstance(file_id, str) and bool(file_id.strip())
+    if kind == "input_audio":
+        audio: Final = as_str_mapping(part.get("input_audio")) or {}
+        if not (has_file_id or part.get("audio_url") or audio.get("data")):
+            return _TPMMediaProjection(value)
     if kind in ("input_image", "image_url", "image", "computer_screenshot"):
         image: Final = {**part, "type": "input_image"} if kind == "computer_screenshot" else part
-        if not image_part_url(image):
+        if not (image_part_url(image) or (kind in ("computer_screenshot", "input_image") and has_file_id)):
             return _TPMMediaProjection(value)
     if kind in ("file", "input_file"):
         file: Final = as_str_mapping(part.get("file")) or {}
         if not any(part.get(key) or file.get(key) for key in ("file_id", "file_data", "file_url")):
             return _TPMMediaProjection(value)
-    return _tpm_tool_result_media(value)
+    return _tpm_media_leaf(value)
+
+
+def _tpm_tool_output(value: object) -> _TPMMediaProjection:
+    if isinstance(value, (list, tuple)):
+        return _tpm_media_list(value, _tpm_tool_output_part)
+    return _tpm_tool_output_part(value)
 
 
 def _tpm_input_media(value: object) -> _TPMMediaProjection:

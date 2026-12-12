@@ -1731,10 +1731,15 @@ async def test_completed_event_without_usage_counts_multimodal_input_as_messages
 
 
 @pytest.mark.asyncio
-async def test_stream_without_usage_keeps_estimate_for_native_audio_file_with_format() -> None:
-    audio: Final = {
-        "type": "input_audio", "file_id": "file-recording", "format": {"type": "audio/pcm", "sample_rate": 16000}
-    }
+@pytest.mark.parametrize("fields", [{}, {"format": "wav"}, {"format": {"type": "audio/pcm", "sample_rate": 16000}}])
+async def test_stream_without_usage_counts_audio_file_once_at_the_audio_rate(
+    fields: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils.audio_utils.utils import DEFAULT_AUDIO_TOKEN_ESTIMATE
+    from litellm.responses.utils import ResponseAPILoggingUtils
+
+    audio: Final = {"type": "input_audio", "file_id": "file-recording", **fields}
+    text: Final = {"type": "input_text", "text": "Describe"}
     iterator: Final = _make_iterator(
         sse_events=[
             _sse_event({"type": "response.output_text.delta", "delta": "hello world"}),
@@ -1742,14 +1747,27 @@ async def test_stream_without_usage_keeps_estimate_for_native_audio_file_with_fo
         ],
         logging_obj=_logging_obj_stub(),
         config=_mock_config_with_completed_response(_responses_api_response_without_usage()),
-        request_data={"input": [{"role": "user", "content": [audio, {"type": "input_text", "text": "Describe"}]}]},
+        request_data={"input": [{"role": "user", "content": [audio, text]}]},
     )
     async for _ in iterator:
         pass
     usage: Final = iterator.completed_response.response.usage
-    assert usage is not None
-    assert usage.input_tokens > 0
-    assert usage.output_tokens > 0
+    baseline: Final = _estimate_usage_from_text(
+        iterator.model, [{"role": "user", "content": [text]}], {}, "hello world"
+    )
+    assert baseline.input_tokens_details is None
+    assert usage.input_tokens == baseline.input_tokens + DEFAULT_AUDIO_TOKEN_ESTIMATE
+    assert usage.input_tokens_details.audio_tokens == DEFAULT_AUDIO_TOKEN_ESTIMATE
+    assert usage.output_tokens == baseline.output_tokens
+    assert usage.total_tokens == usage.input_tokens + usage.output_tokens
+
+    model: Final = "openai/audio-stream-estimate-test"
+    rates: Final = {"input_cost_per_token": 1e-6, "input_cost_per_audio_token": 1e-3, "output_cost_per_token": 2e-6}
+    monkeypatch.setitem(litellm.model_cost, model, {"litellm_provider": "openai", "mode": "chat", **rates})
+    chat_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
+    input_cost, _ = litellm.cost_per_token(model=model, usage_object=chat_usage)
+    text_cost: Final = baseline.input_tokens * rates["input_cost_per_token"]
+    assert input_cost == pytest.approx(text_cost + DEFAULT_AUDIO_TOKEN_ESTIMATE * rates["input_cost_per_audio_token"])
 
 
 @pytest.mark.asyncio

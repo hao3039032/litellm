@@ -6620,6 +6620,8 @@ class TestResponsesInputTokens:
             app.dependency_overrides.pop(_proxy_general_settings, None)
 
     def test_file_audio_format_is_forwarded_to_native_count_without_chat_validation(self) -> None:
+        from litellm.litellm_core_utils.audio_utils.utils import DEFAULT_AUDIO_TOKEN_ESTIMATE
+
         audio: Final = {
             "type": "input_audio",
             "file_id": "file-recording",
@@ -6629,6 +6631,10 @@ class TestResponsesInputTokens:
         response, counter = self._post_input_tokens({"model": "gpt-6.3-astra", "input": inputs})
         assert response.status_code == 200, response.text
         assert counter.call_args.kwargs["responses_request"]["input"] == inputs
+        local: Final = counter.call_args.kwargs["request"]
+        baseline: Final = litellm.token_counter(model=local.model, messages=[{"role": "user", "content": []}])
+        counted: Final = litellm.token_counter(model=local.model, messages=local.messages)
+        assert counted == baseline + DEFAULT_AUDIO_TOKEN_ESTIMATE
 
     def test_string_input_returns_openai_input_tokens_shape(self):
         response, counter = self._post_input_tokens({"model": "gpt-4o", "input": "Hello, how are you?"})

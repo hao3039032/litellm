@@ -349,6 +349,8 @@ def test_responses_input_audio_decodes_audio_url_and_file_id_shapes(
         {"type": "input_audio", "audio_url": "data:audio/wav;base64,AAAA", "format": 42},
         {"type": "input_audio", "file_id": ""},
         {"type": "input_audio", "file_id": 42},
+        {"type": "input_audio", "file_id": "private.wav", "mime_type": ["audio/wav"]},
+        {"type": "input_audio", "file_id": "private.wav", "content_type": {"file_url": "private.wav"}},
         {
             "type": "input_audio",
             "file_id": "private.wav",
@@ -378,6 +380,29 @@ def test_malformed_responses_input_audio_still_raises_sanitized_bad_request(bad_
 def test_audio_file_bridge_sends_only_the_checked_reference(kind: str, conflict: dict[str, object]) -> None:
     audio: Final = {"type": "input_audio", "file_id": "file-authorized", **conflict}
     assert _normalize_media_content(kind, [audio]) == [{"type": "file", "file": {"file_id": "file-authorized"}}]
+
+
+@pytest.mark.parametrize(
+    ("hints", "expected"),
+    [
+        ({"mime_type": "audio/wav"}, "audio/wav"),
+        ({"content_type": "audio/ogg"}, "audio/ogg"),
+        ({"mime_type": "audio/wav", "content_type": "audio/ogg"}, "audio/wav"),
+        ({"format": "mp3", "mime_type": "audio/wav", "content_type": "audio/ogg"}, "mp3"),
+    ],
+)
+def test_audio_file_bridge_preserves_top_level_mime_hints_only(hints: dict[str, str], expected: str) -> None:
+    file_id: Final = "gs://media-test/recording.bin"
+    audio: Final = {
+        "type": "input_audio",
+        "file_id": file_id,
+        **hints,
+        "file": {"file_data": "https://example.invalid/other", "mime_type": "audio/flac"},
+        "file_url": "https://example.invalid/other",
+    }
+    assert _normalize_media_content("function_call_output", [audio]) == [
+        {"type": "file", "file": {"file_id": file_id, "format": expected}}
+    ]
 
 
 @pytest.mark.parametrize("sample_rate", [8000, 16000, 24000, 48000])

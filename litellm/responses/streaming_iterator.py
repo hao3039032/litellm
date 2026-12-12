@@ -71,6 +71,7 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
 )
 from litellm.litellm_core_utils.socket_logging import track_socket_logging
 from litellm.litellm_core_utils.thread_pool_executor import executor
+from litellm.litellm_core_utils.token_counter import input_audio_tokens
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.responses.litellm_completion_transformation.transformation import (
@@ -82,6 +83,7 @@ from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.llms.openai import (
     PART_UNION_TYPES,
     ErrorEventError,
+    InputTokensDetails,
     ResponseAPIUsage,
     ResponseIncompleteEvent,
     ResponsesAPIResponse,
@@ -2110,8 +2112,10 @@ def _estimate_usage_from_text(
     output_tokens: Final = litellm.token_counter(  # pyright: ignore[reportUnknownMemberType]  # token_counter's public signature is untyped
         model=model, text=generated_text, count_response_tokens=True
     )
+    audio_tokens: Final = input_audio_tokens(model, messages)
     return ResponseAPIUsage(
         input_tokens=input_tokens,
+        input_tokens_details=InputTokensDetails(audio_tokens=audio_tokens) if audio_tokens else None,
         output_tokens=output_tokens,
         total_tokens=input_tokens + output_tokens,
     )

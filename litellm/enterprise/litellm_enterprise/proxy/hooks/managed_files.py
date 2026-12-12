@@ -215,6 +215,10 @@ def _chat_message_file_id(part: object, role: str) -> str | None:
     fields: Final = as_str_mapping(part)
     if fields is None:
         return None
+    if fields.get("type") == "input_audio":
+        audio_file_id: Final = fields.get("file_id")
+        if isinstance(audio_file_id, str) and audio_file_id:
+            return audio_file_id
     if role == "user" and fields.get("type") == "file":
         file: Final = as_str_mapping(fields.get("file")) or {}
         file_id: Final = file.get("file_id")
@@ -250,6 +254,8 @@ def _gemini_assistant_image_file_ids(value: object) -> Iterator[str]:
 def _gemini_responses_input_file_id(fields: Mapping[str, object]) -> str | None:
     from litellm.responses.litellm_completion_transformation.transformation import decode_responses_media
 
+    if fields.get("type") == "input_audio":
+        return None
     if fields.get("type") == "input_file" and isinstance(fields.get("file_id"), str) and fields.get("file_id"):
         return None  # The standard Responses file ID lookup already covers explicit IDs.
     try:
@@ -2288,43 +2294,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                     yield file_id
 
     def get_file_ids_from_responses_input(self, input: Union[str, List[Dict[str, object]]]) -> List[str]:
-        """
-        Gets file ids from responses API input.
+        from litellm.litellm_core_utils.prompt_templates.file_id_utils import responses_input_file_ids
 
-        The input can be:
-        - A string (no files)
-        - A list of input items, where each item can have:
-          - type: "input_file" with file_id
-          - content: a list that can contain items with type: "input_file" and file_id
-        """
-        file_ids: List[str] = []
-
-        if isinstance(input, str):
-            return file_ids
-
-        if not isinstance(input, list):
-            return file_ids
-
-        for item in input:
-            if not isinstance(item, dict):
-                continue
-
-            # Check for direct input_file / input_audio type
-            if item.get("type") in ("input_file", "input_audio"):
-                file_id = item.get("file_id")
-                if isinstance(file_id, str) and file_id:
-                    file_ids.append(file_id)
-
-            # Check for input_file / input_audio in content array
-            content = item.get("content")
-            if isinstance(content, list):
-                for content_item in content:
-                    if isinstance(content_item, dict) and content_item.get("type") in ("input_file", "input_audio"):
-                        file_id = content_item.get("file_id")
-                        if isinstance(file_id, str) and file_id:
-                            file_ids.append(file_id)
-
-        return file_ids
+        return list(responses_input_file_ids(input))
 
     def get_file_ids_from_responses_tools(self, tools: List[Dict[str, object]]) -> List[str]:
         """

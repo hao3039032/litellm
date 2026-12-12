@@ -459,3 +459,26 @@ def test_update_responses_input_with_model_file_ids_remaps_input_audio_file_id()
     assert mapped[0]["content"][0]["file_id"] == "file-openai-audio-99"
     assert decoded[0]["content"][0]["file_id"] == raw_id
 
+
+@pytest.mark.parametrize("kind", ["function_call_output", "custom_tool_call_output"])
+@pytest.mark.parametrize("listed", [False, True])
+def test_responses_audio_tool_files_are_mapped_without_rewriting_opaque_fields(kind: str, listed: bool) -> None:
+    from copy import deepcopy
+
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import responses_input_file_ids
+
+    audio: Final = {"type": "input_audio", "file_id": "unified-audio"}
+    items: Final = [
+        {"type": kind, "call_id": "call_audio", "output": [audio] if listed else audio},
+        {"type": "function_call", "arguments": {"content": [audio], "output": audio}},
+    ]
+    original: Final = deepcopy(items)
+    assert tuple(responses_input_file_ids(items)) == ("unified-audio",)
+    mapped: Final = update_responses_input_with_model_file_ids(
+        items, "deployment", {"unified-audio": {"deployment": "file-provider-audio"}}
+    )
+    expected_audio: Final = {"type": "input_audio", "file_id": "file-provider-audio"}
+    assert mapped[0]["output"] == ([expected_audio] if listed else expected_audio)
+    assert mapped[1] == original[1]
+    assert items == original
+

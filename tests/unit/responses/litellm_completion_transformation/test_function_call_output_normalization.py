@@ -317,14 +317,6 @@ def test_only_anthropic_routes_receive_tool_references(
             {"type": "input_audio", "input_audio": {"data": "SUQz", "format": "mp3"}},
         ),
         (
-            {
-                "type": "input_audio",
-                "audio_url": "data:audio/pcm;base64,AAAA",
-                "format": {"type": "audio/pcm", "sample_rate": 16000},
-            },
-            {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "pcm16"}},
-        ),
-        (
             {"type": "input_audio", "file_id": "file-audio-123"},
             {"type": "file", "file": {"file_id": "file-audio-123"}},
         ),
@@ -344,6 +336,9 @@ def test_responses_input_audio_decodes_audio_url_and_file_id_shapes(
 @pytest.mark.parametrize(
     "bad_audio_part",
     [
+        {"type": "input_audio", "audio_url": "https://example.com/private.wav"},
+        {"type": "input_audio", "audio_url": "http://example.com/private.wav"},
+        {"type": "input_audio", "audio_url": "data:audio/wav,not-base64"},
         {"type": "input_audio", "audio_url": ""},
         {"type": "input_audio", "audio_url": 42},
         {"type": "input_audio", "audio_url": "data:audio/wav;base64,"},
@@ -359,4 +354,58 @@ def test_malformed_responses_input_audio_still_raises_sanitized_bad_request(bad_
             responses_api_request={},
         )
     assert error.value.status_code == 400
+    assert "private.wav" not in str(error.value)
 
+
+@pytest.mark.parametrize("sample_rate", [8000, 16000, 24000, 48000])
+@pytest.mark.parametrize("kind", ["direct", "function_call_output", "custom_tool_call_output"])
+def test_responses_pcm_bridge_preserves_sample_rate_frames_and_caller(sample_rate: int, kind: str) -> None:
+    import base64
+    import io
+    import wave
+
+    frames: Final = b"\x01\x00\xff\xff" * 100
+    audio: Final = {
+        "type": "input_audio",
+        "audio_url": "data:audio/pcm;base64," + base64.b64encode(frames).decode(),
+        "format": {"type": "audio/pcm", "sample_rate": sample_rate},
+    }
+    original: Final = deepcopy(audio)
+    converted: Final = _normalize_media_content(kind, [audio])
+    assert converted[0]["input_audio"]["format"] == "wav"
+    with wave.open(io.BytesIO(base64.b64decode(converted[0]["input_audio"]["data"])), "rb") as wav:
+        assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (sample_rate, 1, 2)
+        assert wav.getnframes() == len(frames) // 2
+        assert wav.readframes(wav.getnframes()) == frames
+    assert audio == original
+
+
+@pytest.mark.parametrize("payload", ["", "AA==", "private-payload"])
+def test_responses_pcm_bridge_rejects_invalid_frames_without_leaking_payload(payload: str) -> None:
+    with pytest.raises(BadRequestError, match="Invalid Responses media content") as error:
+        _normalize_media_content(
+            "direct",
+            [
+                {
+                    "type": "input_audio",
+                    "audio_url": f"data:audio/pcm;base64,{payload}",
+                    "format": {"type": "audio/pcm", "sample_rate": 16000},
+                }
+            ],
+        )
+    assert "private-payload" not in str(error.value)
+
+
+@pytest.mark.parametrize("sample_rate", [None, True, 7999, 48001, 16000.0, "16000"])
+def test_responses_pcm_bridge_rejects_invalid_sample_rates(sample_rate: object) -> None:
+    with pytest.raises(BadRequestError, match="Invalid Responses media content"):
+        _normalize_media_content(
+            "direct",
+            [
+                {
+                    "type": "input_audio",
+                    "audio_url": "data:audio/pcm;base64,AAAAAA==",
+                    "format": {"type": "audio/pcm", "sample_rate": sample_rate},
+                }
+            ],
+        )

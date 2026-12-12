@@ -113,7 +113,13 @@ def _tpm_input_audio_media(part: Mapping[str, object]) -> _TPMMediaProjection:
         audio_format: Final = _responses_audio_format(part, audio_url)
         return _TPMMediaProjection(
             _tpm_blank_fields(part, ("audio_url",)),
-            ({"type": "input_audio", "input_audio": {"data": encoded, "format": audio_format}},),
+            (
+                {
+                    "type": "input_audio",
+                    "input_audio": {"data": encoded, "format": audio_format},
+                    **({"format": part["format"]} if "format" in part else {}),
+                },
+            ),
         )
     file_id: Final = part.get("file_id")
     if isinstance(file_id, str) and file_id:

@@ -1,14 +1,14 @@
 import io
 import mimetypes
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from os import PathLike
 from pathlib import Path
 from typing import Final, Protocol, cast  # noqa: TID251  # Existing casts retained unchanged in this pure move
 
 from litellm import verbose_logger
 from litellm.litellm_core_utils.batch_utils import InMemoryFile
-from litellm.litellm_core_utils.core_helpers import json_contains, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_contains, require_attributes
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionFileObject,
@@ -131,24 +131,40 @@ def update_messages_with_model_file_ids(
     return messages
 
 
-def update_responses_input_with_model_file_ids(
-    input: object,
-    model_id: object = None,
-    model_file_id_mapping: object = None,
-) -> object:
-    """
-    Updates responses API input with provider-specific file IDs.
-    File IDs are always inside the content array, not as direct input_file items.
+def responses_file_id(part: Mapping[str, object]) -> str | None:
+    fields: Final = as_str_mapping(part.get("file")) if part.get("type") == "file" else part
+    if part.get("type") not in ("input_file", "input_audio", "file") or fields is None:
+        return None
+    file_id: Final = fields.get("file_id")
+    return file_id if isinstance(file_id, str) and file_id else None
 
-    For managed files (unified file IDs), uses model_file_id_mapping if provided,
-    otherwise decodes the base64-encoded unified file ID and extracts the llm_output_file_id directly.
 
-    Args:
-        input: The responses API input parameter
-        model_id: The model ID to use for looking up provider-specific file IDs
-        model_file_id_mapping: Dictionary mapping litellm file IDs to provider file IDs
-                               Format: {"litellm_file_id": {"model_id": "provider_file_id"}}
-    """
+def _responses_file_container_keys(item: Mapping[str, object]) -> tuple[str, ...]:
+    return (
+        ("content", "output")
+        if item.get("type") in ("function_call_output", "custom_tool_call_output")
+        else ("content",)
+    )
+
+
+def _responses_file_parts_in(value: object) -> Sequence[Mapping[str, object]]:
+    fields: Final = as_str_mapping(value)
+    if fields is not None:
+        return (fields,)
+    return tuple(part for item in as_object_list(value) or () if (part := as_str_mapping(item)) is not None)
+
+
+def responses_input_file_ids(input: object) -> Iterator[str]:
+    for item in _responses_file_parts_in(input):
+        if (file_id := responses_file_id(item)) is not None:
+            yield file_id
+        for key in _responses_file_container_keys(item):
+            for part in _responses_file_parts_in(item.get(key)):
+                if (file_id := responses_file_id(part)) is not None:
+                    yield file_id
+
+
+def _responses_provider_file_id(file_id: str, model_id: object, mapping: object) -> object:
     from litellm.proxy.openai_files_endpoints.common_utils import (
         convert_b64_uid_to_unified_uid,
         get_original_file_id,
@@ -156,65 +172,55 @@ def update_responses_input_with_model_file_ids(
         is_model_embedded_id,
     )
 
-    if isinstance(input, str):
+    if mapping and model_id and json_contains(mapping, file_id):
+        return _mapped_provider_file_id(mapping, file_id, model_id) or file_id
+    if is_base64_encoded_unified_file_id(file_id):
+        unified: Final = convert_b64_uid_to_unified_uid(file_id)
+        return unified.split("llm_output_file_id,")[1].split(";")[0] if "llm_output_file_id," in unified else file_id
+    return get_original_file_id(file_id) if is_model_embedded_id(file_id) else file_id
+
+
+def _mapped_responses_file_part(value: object, model_id: object, mapping: object) -> object:
+    part: Final = as_str_mapping(value)
+    file_id: Final = responses_file_id(part) if part is not None else None
+    if part is None or file_id is None:
+        return value
+    provider_id: Final = _responses_provider_file_id(file_id, model_id, mapping)
+    if part.get("type") == "file":
+        return {**part, "file": {**(as_str_mapping(part.get("file")) or {}), "file_id": provider_id}}
+    return {**part, "file_id": provider_id}
+
+
+def _mapped_responses_file_container(value: object, model_id: object, mapping: object) -> object:
+    parts: Final = as_object_list(value)
+    if parts is None:
+        return _mapped_responses_file_part(value, model_id, mapping)
+    return [_mapped_responses_file_part(part, model_id, mapping) for part in parts]
+
+
+def _mapped_responses_file_item(value: object, model_id: object, mapping: object) -> object:
+    item: Final = as_str_mapping(_mapped_responses_file_part(value, model_id, mapping))
+    if item is None:
+        return value
+    return {
+        **item,
+        **{
+            key: _mapped_responses_file_container(item[key], model_id, mapping)
+            for key in _responses_file_container_keys(item)
+            if key in item
+        },
+    }
+
+
+def update_responses_input_with_model_file_ids(
+    input: object,
+    model_id: object = None,
+    model_file_id_mapping: object = None,
+) -> object:
+    items: Final = as_object_list(input)
+    if items is None:
         return input
-
-    if not isinstance(input, list):
-        return input
-
-    updated_input: Final[list[object]] = []
-    for item in input:
-        if not isinstance(item, dict):
-            updated_input.append(item)
-            continue
-
-        updated_item = item.copy()
-        content = item.get("content")
-        if isinstance(content, list):
-            updated_content = []
-            for content_item in content:
-                if isinstance(content_item, dict) and content_item.get("type") in ("input_file", "input_audio"):
-                    file_id = content_item.get("file_id")
-                    if isinstance(file_id, str) and file_id:
-                        provider_file_id = file_id  # Default to original
-
-                        # Check if we have a mapping for this file ID
-                        if model_file_id_mapping and model_id and json_contains(model_file_id_mapping, file_id):
-                            # Use the model-specific file ID from mapping
-                            provider_file_id = (
-                                _mapped_provider_file_id(model_file_id_mapping, file_id, model_id) or file_id
-                            )
-                            updated_content_item = content_item.copy()
-                            updated_content_item["file_id"] = provider_file_id
-                            updated_content.append(updated_content_item)
-                        else:
-                            # Check if this is a base64-encoded unified file ID without mapping
-                            is_unified_file_id = is_base64_encoded_unified_file_id(file_id)
-                            if is_unified_file_id:
-                                # Fallback: decode unified file ID
-                                unified_file_id = convert_b64_uid_to_unified_uid(file_id)
-                                if "llm_output_file_id," in unified_file_id:
-                                    provider_file_id = unified_file_id.split("llm_output_file_id,")[1].split(";")[0]
-
-                                updated_content_item = content_item.copy()
-                                updated_content_item["file_id"] = provider_file_id
-                                updated_content.append(updated_content_item)
-                            elif is_model_embedded_id(file_id):
-                                updated_content_item = content_item.copy()
-                                updated_content_item["file_id"] = get_original_file_id(file_id)
-                                updated_content.append(updated_content_item)
-                            else:
-                                # Not a managed file, keep as-is
-                                updated_content.append(content_item)
-                    else:
-                        updated_content.append(content_item)
-                else:
-                    updated_content.append(content_item)
-            updated_item["content"] = updated_content
-
-        updated_input.append(updated_item)
-
-    return updated_input
+    return [_mapped_responses_file_item(item, model_id, model_file_id_mapping) for item in items]
 
 
 def _decode_vector_store_ids_in_tools(

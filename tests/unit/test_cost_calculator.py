@@ -5305,6 +5305,52 @@ def _text_batch_prices() -> ModelInfo:
     return {"input_cost_per_token": 3e-7, "input_cost_per_token_batches": 1.5e-7}
 
 
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_request_only_audio_cost_uses_audio_rate_without_changing_provider_usage(
+    monkeypatch: pytest.MonkeyPatch, provider: str, nested: bool
+) -> None:
+    import base64
+    import io
+    import wave
+
+    from litellm.litellm_core_utils.token_counter import estimate_media_block_tokens
+
+    model: Final = f"{provider}/gemini-audio-estimate-test" if provider == "gemini" else "openai/audio-estimate-test"
+    rates: Final = {"input_cost_per_token": 1e-6, "input_cost_per_audio_token": 1e-3, "output_cost_per_token": 2e-6}
+    monkeypatch.setitem(litellm.model_cost, model, {"litellm_provider": provider, "mode": "chat", **rates})
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(bytes(32000))
+    audio: Final = {
+        "type": "input_audio",
+        "input_audio": {"data": base64.b64encode(buffer.getvalue()).decode(), "format": "wav"},
+    }
+    messages: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe"},
+                {"type": "tool_result", "tool_use_id": "call_audio", "content": [audio]} if nested else audio,
+            ],
+        }
+    ]
+    total_tokens: Final = litellm.token_counter(model=model, messages=messages)
+    audio_tokens: Final = estimate_media_block_tokens(audio, (model,), model)
+    expected: Final = (total_tokens - audio_tokens) * rates["input_cost_per_token"] + audio_tokens * rates[
+        "input_cost_per_audio_token"
+    ]
+
+    assert completion_cost(model=model, messages=messages, completion="") == pytest.approx(expected)
+    reported: Final = ModelResponse(usage=Usage(prompt_tokens=5, completion_tokens=3, total_tokens=8))
+    assert completion_cost(model=model, messages=messages, completion_response=reported) == pytest.approx(
+        5 * rates["input_cost_per_token"] + 3 * rates["output_cost_per_token"]
+    )
+
+
 def _uncached_audio_batch_usage(prompt_tokens: int) -> Usage:
     return Usage(
         prompt_tokens=prompt_tokens,

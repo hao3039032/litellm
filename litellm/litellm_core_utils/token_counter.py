@@ -661,11 +661,27 @@ def _input_audio_base64_data(block: Mapping[str, object]) -> str | None:
 
 
 def estimate_media_block_tokens(block: Mapping[str, object], models: Sequence[str], fallback_model: str | None) -> int:
-    from litellm.litellm_core_utils.audio_utils.utils import estimate_audio_tokens
+    from litellm.litellm_core_utils.audio_utils.utils import (
+        audio_seconds_tokens,
+        audio_token_rate,
+        estimate_audio_tokens,
+    )
 
     match block.get("type"):
         case "input_audio":
-            return estimate_audio_tokens(_input_audio_base64_data(block), models, fallback_model=fallback_model)
+            data: Final = _input_audio_base64_data(block)
+            raw_format: Final = as_str_mapping(block.get("format")) or {}
+            sample_rate: Final = raw_format.get("sample_rate")
+            if (
+                data
+                and raw_format.get("type") == "audio/pcm"
+                and type(sample_rate) is int
+                and 8000 <= sample_rate <= 48000
+            ):
+                padding: Final = 2 if data.endswith("==") else 1 if data.endswith("=") else 0
+                frames: Final = (len(data) * 3 // 4 - padding) // 2
+                return audio_seconds_tokens(frames / sample_rate, audio_token_rate(models, fallback_model))
+            return estimate_audio_tokens(data, models, fallback_model=fallback_model)
         case "file":
             return _media_file_tokens(_block_str_field(block, "file", "file_data") or "", models)
         case _:
@@ -1967,35 +1983,57 @@ def inline_pdf_token_delta(model: str, messages: object, pdf_pricing: PdfDocumen
     return inline_pdf_token_deltas(model, messages, (pdf_pricing,))[pdf_pricing]
 
 
+def input_audio_tokens(model: str | None, messages: object) -> int:
+    if litellm.disable_token_counter is True:
+        return 0
+    models: Final = (model,) if model else ()
+    return sum(estimate_media_block_tokens(block, models, None) for block in _input_audio_blocks(messages))
+
+
+def _input_audio_blocks(messages: object) -> Iterator[Mapping[str, object]]:
+    return (block for block in _counted_blocks(messages) if block.get("type") == "input_audio")
+
+
+def messages_contain_input_audio_content_blocks(messages: object) -> bool:
+    return next(_input_audio_blocks(messages), None) is not None
+
+
 def _inline_pdf_data_urls(messages: object) -> Iterator[str]:
     """Each inline PDF the message counter prices, once per occurrence, read through the content the counter reads.
     A container inside itself is skipped, and the same document repeated elsewhere counts every time."""
+    data_urls: Final = map(_inline_pdf_data_url, _counted_blocks(messages))
+    return (data_url for data_url in data_urls if data_url is not None)
+
+
+def _counted_blocks(messages: object) -> Iterator[Mapping[str, object]]:
     pending: Final[list[tuple[object, frozenset[int]]]] = list(  # mutable-ok: traversal stack, recursion is banned
-        chain.from_iterable(map(_message_parts, as_object_list(messages) or ()))
+        chain.from_iterable(map(_message_parts, _message_sequence(messages)))
     )
     while pending:
         node, ancestors = pending.pop()
-        data_url, children = _inline_pdf_visit(node, ancestors)
-        if data_url is not None:
-            yield data_url
+        block, children = _counted_visit(node, ancestors)
+        if block is not None:
+            yield block
         pending.extend(children)
 
 
-def _inline_pdf_visit(
+def _message_sequence(messages: object) -> Sequence[object]:
+    return _OBJECT_LIST.validate_python(messages) if isinstance(messages, (list, tuple)) else ()
+
+
+def _counted_visit(
     node: object, ancestors: frozenset[int]
-) -> tuple[str | None, tuple[tuple[object, frozenset[int]], ...]]:
+) -> tuple[Mapping[str, object] | None, tuple[tuple[object, frozenset[int]], ...]]:
     fields: Final = as_str_mapping(node)
     if fields is None or id(node) in ancestors:
         return None, ()
-    data_url: Final = _inline_pdf_data_url(fields)
-    if data_url is not None:
-        return data_url, ()
     lineage: Final = ancestors | {id(node)}
-    return None, tuple((child, lineage) for child in _counted_children(fields))
+    return fields, tuple((child, lineage) for child in _counted_children(fields))
 
 
 def _message_parts(message: object) -> Iterator[tuple[object, frozenset[int]]]:
-    content: Final = (as_str_mapping(message) or {}).get("content")
+    fields: Final = as_str_mapping(message.model_dump(exclude_none=True) if isinstance(message, BaseModel) else message)
+    content: Final = (fields or {}).get("content")
     return ((part, frozenset({id(message)})) for part in as_object_list(content) or ())
 
 

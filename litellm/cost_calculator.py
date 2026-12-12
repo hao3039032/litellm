@@ -2127,6 +2127,27 @@ def store_receipt_breakdown(
     )
 
 
+_ESTIMATED_TOKEN_COUNT: Final = TypeAdapter(int)
+
+
+def _estimated_prompt_usage(
+    model: str | None, messages: Sequence[object], prompt_tokens: int, completion_tokens: int
+) -> Usage | None:
+    from litellm.litellm_core_utils.token_counter import input_audio_tokens
+
+    audio_tokens: Final = input_audio_tokens(model, messages)
+    if audio_tokens == 0:
+        return None
+    return Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            audio_tokens=audio_tokens, text_tokens=max(prompt_tokens - audio_tokens, 0)
+        ),
+    )
+
+
 def completion_cost(
     completion_response: object | None = None,
     model: str | None = None,
@@ -2708,7 +2729,16 @@ def completion_cost(
                     completion_characters=completion_characters,
                     cache_creation_input_tokens=cache_creation_input_tokens,
                     cache_read_input_tokens=cache_read_input_tokens,
-                    usage_object=cost_per_token_usage_object,
+                    usage_object=(
+                        _estimated_prompt_usage(
+                            candidate_model,
+                            messages,
+                            _ESTIMATED_TOKEN_COUNT.validate_python(prompt_tokens or 0),
+                            _ESTIMATED_TOKEN_COUNT.validate_python(completion_tokens or 0),
+                        )
+                        if completion_response is None
+                        else cost_per_token_usage_object
+                    ),
                     call_type=call_type,
                     audio_transcription_file_duration=audio_transcription_file_duration,
                     rerank_billed_units=rerank_billed_units,

@@ -66,6 +66,7 @@ from litellm.proxy.spend_tracking.input_tokens import (
     models_counted_for,
     models_served_for,
     openai_chat_pdf_file_tokens,
+    request_has_input_audio,
 )
 from litellm.proxy.spend_tracking.native_budgets import (
     new_reservation_id,
@@ -1468,7 +1469,7 @@ def _request_caps(request_body: Mapping[str, object], route: str) -> _RequestCap
     return _RequestCaps(
         n=_to_int(request_body.get("n")),
         input_only=_is_input_only_route(route=route),
-        inline_audio=gemini_body_has_inline_audio(request_body),
+        inline_audio=gemini_body_has_inline_audio(request_body) or request_has_input_audio(request_body),
         cached_content=gemini_body and any(cached_contents),
         sized_prompt=gemini_body,
     )
@@ -1652,7 +1653,7 @@ async def count_request_input_tokens(
     )
     served_models: Final = (
         tuple(dict.fromkeys(chain.from_iterable(models_served_for(model, llm_router, team_id) for model in models)))
-        if "contents" in request_body
+        if "contents" in request_body or request_has_input_audio(request_body)
         else ()
     )
     counts: Final = await count_input_tokens(

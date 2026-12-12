@@ -2,10 +2,13 @@
 Handles transforming from Responses API -> LiteLLM completion  (Chat Completion API)
 """
 
+import base64
+import io
 import json
 import re
 import sys
 import uuid
+import wave
 from collections import Counter
 from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -478,26 +481,43 @@ def _responses_audio_format_str(raw_format: object, mime: str) -> str:
     return "wav"
 
 
+def _responses_inline_audio(payload: str, audio_format: str, raw_format: object) -> Mapping[str, str]:
+    if audio_format != "pcm16":
+        return {"data": payload, "format": audio_format}
+    format_fields: Final = as_str_mapping(raw_format)
+    sample_rate: Final = format_fields.get("sample_rate") if format_fields is not None else None
+    if type(sample_rate) is not int or not 8000 <= sample_rate <= 48000:
+        raise _invalid_responses_media_error()
+    try:
+        frames: Final = base64.b64decode(payload, validate=True)
+    except ValueError:
+        raise _invalid_responses_media_error() from None
+    if not frames or len(frames) % 2:
+        raise _invalid_responses_media_error()
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(frames)
+    return {"data": base64.b64encode(buffer.getvalue()).decode("ascii"), "format": "wav"}
+
+
 def _responses_audio_part(item: Mapping[str, object]) -> _ResponsesMediaPart:
     if "input_audio" in item:
         return _validate_responses_media(_AUDIO_PART_ADAPTER, item)
     if "audio_url" in item:
         audio_url: Final = item.get("audio_url")
-        if not isinstance(audio_url, str) or not audio_url.strip():
+        if not isinstance(audio_url, str) or not audio_url.startswith("data:audio/"):
             raise _invalid_responses_media_error()
-        if audio_url.startswith("data:"):
-            header, sep, payload = audio_url.partition(",")
-            if not sep or not payload:
-                raise _invalid_responses_media_error()
-            mime: Final = header[5:].split(";", 1)[0].strip().lower()
-            data: Final = payload
-        else:
-            mime = ""
-            data = audio_url
+        header, sep, payload = audio_url.partition(",")
+        if not sep or not payload or not header.endswith(";base64"):
+            raise _invalid_responses_media_error()
+        mime: Final = header[5:].split(";", 1)[0].strip().lower()
         audio_format: Final = _responses_audio_format_str(item.get("format"), mime)
         normalized: Final[dict[str, object]] = {
             "type": "input_audio",
-            "input_audio": {"data": data, "format": audio_format},
+            "input_audio": _responses_inline_audio(payload, audio_format, item.get("format")),
             **({"cache_control": item["cache_control"]} if "cache_control" in item else {}),
         }
         return _validate_responses_media(_AUDIO_PART_ADAPTER, normalized)

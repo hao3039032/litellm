@@ -5478,6 +5478,28 @@ def test_a_system_first_openai_compatible_deployment_sends_sanitized_tools_besid
     assert (request["instructions"], request["tools"]) == ("Answer in one word.\n\nReply in French.", [lookup_capital])
 
 
+@pytest.mark.parametrize("continued", [False, True])
+def test_native_responses_keeps_pcm_wire_format_on_first_and_continued_turns(continued: bool) -> None:
+    audio: Final = {
+        "type": "input_audio",
+        "audio_url": "data:audio/pcm;base64,AAABAA==",
+        "format": {"type": "audio/pcm", "sample_rate": 16000},
+    }
+    inputs: Final = [{"role": "user", "content": [audio]}]
+    original: Final = copy.deepcopy(inputs)
+    options: Final = {"previous_response_id": "resp_native_previous"} if continued else {}
+    result: Final = OpenAIResponsesAPIConfig().transform_responses_api_request(
+        model="gpt-6.3-astra",
+        input=inputs,
+        response_api_optional_request_params=options,
+        litellm_params=_OPENAI_API,
+        headers={},
+    )
+    assert result["input"] == original
+    assert inputs == original
+    assert result.get("previous_response_id") == options.get("previous_response_id")
+
+
 def test_audio_capable_model_converts_cache_control_to_prompt_cache_breakpoint_on_input_audio() -> None:
     audio_part: Final = {
         "type": "input_audio",

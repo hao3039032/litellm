@@ -40,6 +40,8 @@ from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_me
 from litellm.litellm_core_utils.token_counter import (
     deployment_openai_model,
     estimate_media_block_tokens,
+    input_audio_tokens,
+    messages_contain_input_audio_content_blocks,
     pdf_page_pricing,
     reads_pdf_pages,
     unresolved_tokenizer_model,
@@ -102,6 +104,13 @@ def _responses_input_has_media(value: object) -> bool:
     return bool(media)
 
 
+def request_has_input_audio(request_body: Mapping[str, object]) -> bool:
+    if messages_contain_input_audio_content_blocks(request_body.get("messages")):
+        return True
+    _, media = split_media_for_tpm(request_body.get("input"))
+    return any(block.get("type") == "input_audio" for block in media)
+
+
 async def count_input_tokens(
     request_body: dict[str, object],
     raw_body: bytes | None,
@@ -117,7 +126,11 @@ async def count_input_tokens(
     groups: Final[tuple[RustTokenizer | None, ...]] = tuple(dict.fromkeys(tokenizer for _, tokenizer in tokenizers))
     raw_input: Final = request_body.get("input")
     counted_raw_body: Final = (
-        None if holds_compaction_summary(raw_input) or _responses_input_has_media(raw_input) else raw_body
+        None
+        if holds_compaction_summary(raw_input)
+        or _responses_input_has_media(raw_input)
+        or messages_contain_input_audio_content_blocks(request_body.get("messages"))
+        else raw_body
     )
     group_counts: Final = [
         await _count_group(
@@ -286,12 +299,18 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
     try:
         if "messages" in request_body:
             try:
-                return litellm.token_counter(
+                counted: Final = litellm.token_counter(
                     model=model,
                     messages=request_body.get("messages") or (),
                     tools=request_body.get("tools"),
                     tool_choice=request_body.get("tool_choice"),
                 )
+                if not served_models:
+                    return counted
+                messages: Final = REQUEST_BODY_FIELDS.validate_python(request_body).get("messages")
+                own_audio: Final = input_audio_tokens(model, messages)
+                served_audio: Final = max(input_audio_tokens(served, messages) for served in served_models)
+                return counted - own_audio + served_audio
             except ValueError:
                 return _count_text_tokens(model=model, text=request_body.get("messages"))
         if "prompt" in request_body:

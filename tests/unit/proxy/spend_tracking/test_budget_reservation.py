@@ -1561,6 +1561,60 @@ def test_a_cached_content_name_on_a_chat_or_responses_body_leaves_the_hold_uncha
     assert named == pytest.approx(plain)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["chat", "responses"])
+@pytest.mark.parametrize("nested", [False, True])
+async def test_audio_alias_budget_counts_the_served_model_and_holds_the_audio_rate(surface: str, nested: bool) -> None:
+    from litellm.litellm_core_utils.audio_utils.utils import estimate_audio_tokens
+    from litellm.proxy.spend_tracking.input_tokens import models_counted_for
+
+    served: Final = "gemini/gemini-audio-budget-test"
+    group: Final = "voice-budget-alias"
+    rates: Final = {"input_cost_per_token": 1e-6, "input_cost_per_audio_token": 1e-3, "output_cost_per_token": 2e-6}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {"model": served, "api_key": "test-key", **rates},
+                "model_info": {"id": "audio-budget-deployment", "max_input_tokens": 100000, "max_output_tokens": 1000},
+            }
+        ]
+    )
+    wav: Final = _wav_base64(4)
+    audio: Final = (
+        {"type": "input_audio", "input_audio": {"data": wav, "format": "wav"}}
+        if surface == "chat"
+        else {"type": "input_audio", "audio_url": f"data:audio/wav;base64,{wav}"}
+    )
+    text: Final = {"type": "text" if surface == "chat" else "input_text", "text": "Describe"}
+    content: Final = (
+        [{"type": "tool_result", "tool_use_id": "call_audio", "content": [text, audio]}]
+        if nested and surface == "chat"
+        else [text, audio]
+    )
+    turns: Final = (
+        [{"type": "function_call_output", "call_id": "call_audio", "output": content}]
+        if nested and surface == "responses"
+        else [{"role": "user", "content": content}]
+    )
+    body: Final = {"model": group, "messages" if surface == "chat" else "input": turns, "max_output_tokens": 16}
+    route: Final = "/v1/chat/completions" if surface == "chat" else "/v1/responses"
+    counted_name: Final = models_counted_for(group, router, None)[0]
+    counts: Final = await count_request_input_tokens(
+        request_body=body, route=route, llm_router=router, team_id=None, raw_body=json.dumps(body).encode()
+    )
+    expected_count: Final = count_input_tokens_for_model(body, counted_name, (served,))
+    unserved_count: Final = count_input_tokens_for_model(body, counted_name)
+    assert counts[group] == expected_count
+    assert expected_count is not None and unserved_count is not None
+    assert expected_count - unserved_count == estimate_audio_tokens(wav, (served,)) - estimate_audio_tokens(
+        wav, (counted_name,)
+    )
+    floor: Final = estimate_request_input_cost(body, route, router, counts)
+    assert floor == pytest.approx(expected_count * rates["input_cost_per_audio_token"])
+    assert floor >= estimate_audio_tokens(wav, (served,)) * rates["input_cost_per_audio_token"]
+
+
 def _priced_responses_router() -> Router:
     return Router(
         model_list=[

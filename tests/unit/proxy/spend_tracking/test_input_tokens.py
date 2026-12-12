@@ -723,3 +723,30 @@ async def test_responses_input_audio_data_url_is_counted_as_audio_not_base64_tex
     )
     assert 10 <= counts["gpt-6.3-astra"] < 500
 
+
+@pytest.mark.parametrize("sample_rate", [8000, 16000, 24000, 48000])
+def test_responses_pcm_budget_uses_declared_duration_and_served_audio_rate(sample_rate: int) -> None:
+    from litellm.litellm_core_utils.audio_utils.utils import DEFAULT_AUDIO_TOKEN_ESTIMATE, audio_token_rate
+    from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_media_for_tpm
+
+    seconds: Final = 45
+    payload: Final = base64.b64encode(bytes(sample_rate * 2 * seconds)).decode()
+    inputs: Final = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_audio",
+                    "audio_url": f"data:audio/pcm;base64,{payload}",
+                    "format": {"type": "audio/pcm", "sample_rate": sample_rate},
+                }
+            ],
+        }
+    ]
+    model: Final = "audio-budget-alias"
+    served: Final = "gemini/gemini-audio-budget-test"
+    projected, _ = split_media_for_tpm(inputs)
+    plain: Final = count_input_tokens_for_model({"input": projected}, model)
+    counted: Final = count_input_tokens_for_model({"input": inputs}, model, (served,))
+    assert plain is not None
+    assert counted == plain - DEFAULT_AUDIO_TOKEN_ESTIMATE + seconds * audio_token_rate((served,), model)

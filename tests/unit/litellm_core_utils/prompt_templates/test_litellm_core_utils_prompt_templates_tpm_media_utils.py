@@ -165,7 +165,11 @@ def test_embedding_media_split_holds_at_most_one_copy_of_a_large_payload(mime: s
                 "audio_url": "",
                 "format": {"type": "audio/pcm", "sample_rate": 16000},
             },
-            {"type": "input_audio", "input_audio": {"data": "PCMDATA", "format": "pcm"}},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "PCMDATA", "format": "pcm"},
+                "format": {"type": "audio/pcm", "sample_rate": 16000},
+            },
         ),
         (
             {"type": "input_audio", "file_id": "file-audio-123"},

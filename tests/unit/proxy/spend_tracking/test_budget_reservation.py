@@ -1690,6 +1690,282 @@ async def test_chat_audio_only_uses_the_serialized_floor_at_applicable_text_rate
         assert estimate_request_max_cost(body, route, router, precomputed) == pytest.approx(expected)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lower_band",
+    (
+        {"output_cost_per_token": 0.0},
+        {},
+        {"output_cost_per_token": 2e-6, "output_cost_per_reasoning_token": 4e-6},
+        {"input_cost_per_audio_token": 1e-3, "output_cost_per_token": 0.0},
+    ),
+    ids=("text-floor", "missing-output", "reasoning-output", "expensive-audio"),
+)
+@pytest.mark.parametrize("mixed", (False, True), ids=("single-rate", "mixed-rates"))
+async def test_chat_audio_selects_each_deployments_tier_before_comparing_holds(
+    lower_band: Mapping[str, float], mixed: bool
+) -> None:
+    group: Final = "voice-tier-group"
+    alias: Final = "voice-tier-alias"
+    backends: Final = ("gemini/gemini-3-audio-test", "gemini/gemini-audio-test")
+    audio: Final = {"type": "input_audio", "input_audio": {"data": _wav_base64(4), "format": "wav"}}
+    message: Final = {"role": "user", "content": [audio]}
+    output: Final = 16
+    body: Final = {"model": alias, "messages": [message], "max_tokens": output}
+    route: Final = "/v1/chat/completions"
+    small, large = (litellm.token_counter(model=backend, messages=[message]) for backend in backends)
+    assert small < large
+    text_rate: Final = 1e-6
+    high_rate: Final = 1e-5
+    tiers: Final = [
+        {"range": [0, small], "input_cost_per_token": text_rate, **lower_band},
+        {
+            "range": [small, 100000],
+            "input_cost_per_token": text_rate,
+            "input_cost_per_audio_token": high_rate,
+            "output_cost_per_token": 0.0,
+        },
+    ]
+    router: Final = Router(
+        model_group_alias={alias: group},
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {"model": backend, "api_key": "<API_KEY>", "tiered_pricing": tiers},
+                "model_info": {"id": f"tier-deployment-{i}"},
+            }
+            for i, backend in enumerate(backends if mixed else backends[:1])
+        ],
+    )
+    counts: Final = await count_request_input_tokens(body, route, router, None)
+    assert counts[alias] == (large if mixed else small)
+    serialized: Final = litellm.token_counter(model=alias, text=json.dumps(message))
+    audio_rate: Final = lower_band.get("input_cost_per_audio_token")
+    floor: Final = serialized * text_rate if audio_rate is None else small * audio_rate
+    assert floor > large * high_rate
+    output_rate: Final = max(
+        lower_band.get("output_cost_per_token", 0.0), lower_band.get("output_cost_per_reasoning_token", 0.0)
+    )
+    for precomputed in (counts, None):
+        assert estimate_request_input_cost(body, route, router, precomputed) == pytest.approx(floor)
+        assert estimate_request_max_cost(body, route, router, precomputed) == pytest.approx(
+            floor + output * output_rate
+        )
+
+
+def _cheap_audio_deployment(group: str) -> Mapping[str, object]:
+    return {
+        "model_name": group,
+        "litellm_params": {
+            "model": "gemini/gemini-3-audio-cheap",
+            "api_key": "<API_KEY>",
+            "input_cost_per_token": 1e-6,
+            "input_cost_per_audio_token": 1e-6,
+            "output_cost_per_token": 0.0,
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("spend_counter_store")
+@pytest.mark.parametrize("text_only", (False, True), ids=("audio-price", "text-floor"))
+@pytest.mark.parametrize(
+    ("row_reasoning", "low_output", "high_output", "expected_output"),
+    (
+        (None, {}, {}, 1e-3),
+        (2e-3, {}, {}, 2e-3),
+        (2e-3, {"output_cost_per_token": 1e-3}, {}, 1e-3),
+        (None, {"output_cost_per_reasoning_token": 3e-3}, {}, 3e-3),
+        (2e-3, {"output_cost_per_reasoning_token": 3e-3}, {"output_cost_per_token": 0.0}, 0.0),
+    ),
+    ids=("row-output", "row-reasoning", "lower-output", "lower-reasoning", "explicit-zero"),
+)
+async def test_chat_audio_reserves_the_winning_tiers_effective_output_price(
+    text_only: bool,
+    row_reasoning: float | None,
+    low_output: Mapping[str, float],
+    high_output: Mapping[str, float],
+    expected_output: float,
+) -> None:
+    group: Final = "audio-output-pricing"
+    served: Final = "gemini/gemini-audio-output-test"
+    audio: Final = {"type": "input_audio", "input_audio": {"data": _wav_base64(4), "format": "wav"}}
+    message: Final = {"role": "user", "content": [audio]}
+    tokens: Final = litellm.token_counter(model=served, messages=[message])
+    output: Final = 16
+    low: Final = {} if text_only else {"input_cost_per_audio_token": 1e-6}
+    high: Final = {} if text_only else {"input_cost_per_audio_token": 1e-4}
+    router: Final = Router(
+        model_list=[
+            _cheap_audio_deployment(group),
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": served,
+                    "api_key": "<API_KEY>",
+                    "output_cost_per_token": 1e-3,
+                    **({"output_cost_per_reasoning_token": row_reasoning} if row_reasoning is not None else {}),
+                    "tiered_pricing": [
+                        {"range": [0, tokens - 1], "input_cost_per_token": 1e-6, **low, **low_output},
+                        {"range": [tokens - 1, 100000], "input_cost_per_token": 1e-6, **high, **high_output},
+                    ],
+                },
+            },
+        ]
+    )
+    reservation: Final = await reserve_budget_for_request(
+        request_body={"model": group, "messages": [message], "max_tokens": output},
+        route="/v1/chat/completions",
+        llm_router=router,
+        valid_token=UserAPIKeyAuth(token="tier-budget", max_budget=10.0),
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+    )
+    assert reservation is not None
+    floor: Final = litellm.token_counter(model=group, text=json.dumps(message)) * 1e-6 if text_only else tokens * 1e-4
+    assert reservation["reserved_cost"] == pytest.approx(floor + output * expected_output)
+
+
+@pytest.mark.parametrize(
+    ("middle", "high", "expected_rate"),
+    ((None, None, 1e-3), (2e-3, None, 2e-3), (0.0, None, 0.0), (2e-3, 0.0, 0.0)),
+    ids=("flat-audio", "nearest-audio", "inherited-zero", "explicit-zero"),
+)
+def test_chat_audio_inherits_the_last_reached_audio_price_in_range_order(
+    middle: float | None, high: float | None, expected_rate: float
+) -> None:
+    group: Final = "voice-sparse-prices"
+    served: Final = "gemini/gemini-audio-sparse-test"
+    clip: Final = {"type": "input_audio", "input_audio": {"data": _wav_base64(4), "format": "wav"}}
+    messages: Final = [{"role": "user", "content": [clip]}]
+    tokens: Final = litellm.token_counter(model=served, messages=messages)
+    base: Final = {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}
+
+    def tier(start: int, end: int, rate: float | None) -> Mapping[str, object]:
+        audio: Final = {"input_cost_per_audio_token": rate} if rate is not None else {}
+        return {"range": [start, end], **base, **audio}
+
+    params: Final = {
+        **base,
+        "model": served,
+        "api_key": "<API_KEY>",
+        "input_cost_per_audio_token": 1e-3,
+        "tiered_pricing": [tier(tokens - 1, 100000, high), tier(0, 1, None), tier(1, tokens - 1, middle)],
+    }
+    router: Final = Router(model_list=[{"model_name": group, "litellm_params": params}])
+    body: Final = {"model": group, "messages": messages, "max_tokens": 16}
+    route: Final = "/v1/chat/completions"
+    assert estimate_request_input_cost(body, route, router) == pytest.approx(tokens * expected_rate)
+    assert estimate_request_max_cost(body, route, router) == pytest.approx(tokens * expected_rate)
+
+
+@pytest.mark.parametrize("location", ("global", "us-east1"))
+def test_chat_audio_prices_vertex_at_its_location_when_a_sibling_counts_audio_differently(location: str) -> None:
+    group: Final = "voice-location"
+    served: Final = "vertex_ai/gemini-audio-region-test"
+    rate: Final = 1e-4
+    uplift: Final = 1.25
+    litellm.register_model(
+        {
+            served: {
+                "litellm_provider": "vertex_ai-language-models",
+                "mode": "chat",
+                "input_cost_per_token": 1e-6,
+                "input_cost_per_audio_token": rate,
+                "output_cost_per_token": 0.0,
+                "regional_endpoint_uplift_multiplier": uplift,
+            }
+        },
+        persist_across_reloads=False,
+        add_to_provider_model_sets=False,
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {"model": served, "vertex_location": location, "vertex_project": "p"},
+            },
+            _cheap_audio_deployment(group),
+        ]
+    )
+    audio: Final = {"type": "input_audio", "input_audio": {"data": _wav_base64(4), "format": "wav"}}
+    messages: Final = [{"role": "user", "content": [audio]}]
+    body: Final = {"model": group, "messages": messages}
+    tokens: Final = litellm.token_counter(model=served, messages=messages)
+    expected: Final = tokens * rate * (1 if location == "global" else uplift)
+    assert estimate_request_input_cost(body, "/v1/chat/completions", router) == pytest.approx(expected)
+
+
+@pytest.mark.asyncio
+async def test_chat_audio_alias_uses_only_the_routed_deployment_to_select_its_price() -> None:
+    alias: Final = "shadowed-voice"
+    target: Final = "served-voice"
+    served: Final = "gemini/gemini-3-audio-target"
+    prices: Final = {"api_key": "<API_KEY>", "input_cost_per_token": 1e-6, "output_cost_per_token": 0.0}
+    rate: Final = 1e-3
+    router: Final = Router(
+        model_group_alias={alias: target},
+        model_list=[
+            {
+                "model_name": alias,
+                "litellm_params": {**prices, "model": "gemini/gemini-audio-other", "input_cost_per_audio_token": 1e-6},
+            },
+            {"model_name": target, "litellm_params": {**prices, "model": served, "input_cost_per_audio_token": rate}},
+        ],
+    )
+    audio: Final = {"type": "input_audio", "input_audio": {"data": _wav_base64(4), "format": "wav"}}
+    messages: Final = [{"role": "user", "content": [{"type": "text", "text": "Describe " * 40}, audio]}]
+    body: Final = {"model": alias, "messages": messages}
+    route: Final = "/v1/chat/completions"
+    counts: Final = await count_request_input_tokens(body, route, router, None)
+    assert counts[alias] == litellm.token_counter(model=served, messages=messages)
+    assert counts[alias] is not None
+    assert estimate_request_input_cost(body, route, router, counts) == pytest.approx(counts[alias] * rate)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("spend_counter_store")
+@pytest.mark.parametrize("requested", ("team-voice", "voice-alias", "team-voices"))
+async def test_chat_audio_reserves_at_the_team_price_instead_of_the_shared_price(requested: str) -> None:
+    group: Final = "team-voice"
+    served: Final = "gemini/gemini-3-audio-team"
+    rate: Final = 1e-3
+    params: Final = {"api_key": "<API_KEY>", "input_cost_per_token": 1e-6, "output_cost_per_token": 0.0}
+    router: Final = Router(
+        model_group_alias={"voice-alias": group},
+        routing_groups=[{"group_name": "team-voices", "models": [group], "routing_strategy": "simple-shuffle"}],
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {**params, "model": "gemini/gemini-audio-shared", "input_cost_per_token": rate},
+            },
+            {
+                "model_name": "team-owned-voice",
+                "model_info": {"team_id": "team-a", "team_public_model_name": group},
+                "litellm_params": {**params, "model": served, "input_cost_per_audio_token": rate},
+            },
+        ],
+    )
+    audio: Final = {"type": "input_audio", "input_audio": {"data": _wav_base64(4), "format": "wav"}}
+    messages: Final = [{"role": "user", "content": [audio]}]
+    reservation: Final = await reserve_budget_for_request(
+        request_body={"model": requested, "messages": messages},
+        route="/v1/chat/completions",
+        llm_router=router,
+        valid_token=UserAPIKeyAuth(token="team-budget", team_id="team-a", max_budget=10.0),
+        team_object=None,
+        user_object=None,
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+    )
+    assert reservation is not None
+    assert reservation["reserved_cost"] == pytest.approx(litellm.token_counter(model=served, messages=messages) * rate)
+
+
 def test_chat_audio_media_fallback_counts_the_function_and_its_choice_once() -> None:
     model: Final = "gemini/gemini-audio-budget-test"
     clip: Final = {"type": "input_audio", "input_audio": {"data": _wav_base64(4), "format": "wav"}}

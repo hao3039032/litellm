@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
-from itertools import accumulate, chain, product
+from itertools import accumulate, chain, islice, product
 from types import MappingProxyType
 from typing import Final, Literal, NoReturn, SupportsFloat, SupportsIndex, SupportsInt, TypeAlias, cast
 
@@ -23,7 +23,9 @@ from litellm.cost.shared.tiered_pricing import select_tier_for_input
 from litellm.exceptions import BadRequestError
 from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
+from litellm.litellm_core_utils.audio_utils.utils import audio_token_rate
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of
+from litellm.litellm_core_utils.deployment_pricing import deployment_backend_model
 from litellm.litellm_core_utils.duration_parser import (
     duration_in_seconds,
     is_annual_budget_duration,
@@ -33,7 +35,10 @@ from litellm.litellm_core_utils.duration_parser import (
 from litellm.litellm_core_utils.duration_parser import (
     get_budget_window_start as calendar_budget_window_start,
 )
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
+from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
+from litellm.litellm_core_utils.token_counter import input_audio_tokens
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
@@ -70,6 +75,7 @@ from litellm.proxy.spend_tracking.input_tokens import (
     models_served_for,
     openai_chat_pdf_file_tokens,
     request_has_input_audio,
+    routed_deployments,
     serialized_chat_tokens,
 )
 from litellm.proxy.spend_tracking.native_budgets import (
@@ -98,13 +104,14 @@ from litellm.redis.stores.spend_counters.types import customer_window_counter
 from litellm.responses.main import will_bridge_to_chat_completions
 from litellm.router import Router
 from litellm.router_api import RoutingContext
+from litellm.router_utils.model_group_pricing import deployment_pricing
 from litellm.rust_bridge._rust import BOUND_DEFAULT_MAX_OUTPUT_TOKENS
 from litellm.types.proxy.auth.customer_hierarchy import (
     AppDurationLimit,
     CustomerScopeKey,
 )
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
-from litellm.types.router import DeploymentPricing, DeploymentTypedDict, ModelGroupInfo
+from litellm.types.router import DeploymentPricing, ModelGroupInfo
 from litellm.types.utils import CallTypes, LlmProviders
 from litellm.utils import ProviderConfigManager
 
@@ -1385,9 +1392,11 @@ class _ModelShapes:
     shapes: tuple[_CostShape, ...]
     rows: tuple[Mapping[str, object], ...]
     serving: tuple[_ServingDeployment, ...]
+    audio_backends: tuple[str, ...] = ()
 
 
 _NO_SHAPES: Final = _ModelShapes(shapes=(), rows=(), serving=())
+_OUTPUT_RATE_FIELDS: Final = ("output_cost_per_token", "output_cost_per_reasoning_token")
 
 
 def _text_priced_audio_shape(info: Mapping[str, object], counted: int) -> _CostShape | None:
@@ -1400,12 +1409,23 @@ def _text_priced_audio_shape(info: Mapping[str, object], counted: int) -> _CostS
         {
             "from": "group",
             "input": _to_float(prices.get("input_cost_per_token")),
-            "output": _to_float(prices.get("output_cost_per_token")),
+            "output": max(
+                (rate for key in _OUTPUT_RATE_FIELDS if (rate := _to_float(prices.get(key))) is not None),
+                default=0.0 if tier is not None else None,
+            ),
             "max_input_tokens": _to_int(info.get("max_input_tokens")),
             "max_output_tokens": _to_int(info.get("max_output_tokens")),
         }
     )
     return _CostShape(flat=flat, tiers=None, deployments=())
+
+
+def _deployment_audio_counts(messages: object, counted: int, backends: Sequence[str]) -> tuple[int, ...]:
+    rates: Final = tuple(audio_token_rate((backend,), None) for backend in backends)
+    by_rate: Final = dict(zip(rates, backends, strict=True))
+    audio: Final = {rate: input_audio_tokens(backend, messages) for rate, backend in by_rate.items()}
+    non_audio: Final = max(counted - max(audio.values()), 0)
+    return tuple(non_audio + audio[rate] for rate in rates)
 
 
 def _bound(
@@ -1422,38 +1442,49 @@ def _bound(
         request_body=request_body, route=route, llm_router=llm_router, path_params=path_params
     )
     body: Final = _WINDOW_OBJECT.validate_python(request_body)
-    per_model: Final = tuple(_model_shapes(model, llm_router) for model in models)
-    offsets: Final = tuple(accumulate((len(shapes.rows) for shapes in per_model), initial=0))
     request: Final = _request_caps(body, route)
+    chat_audio: Final = request["inline_audio"] and "messages" in request_body
+    per_model: Final = tuple(
+        _model_shapes(model, llm_router, chat_audio=chat_audio, team_id=team_id) for model in models
+    )
+    offsets: Final = tuple(accumulate((len(shapes.rows) for shapes in per_model), initial=0))
 
     def counted_input(model: str, shapes: _ModelShapes) -> int | None:
         if input_token_counts is not None and model in input_token_counts:
             return input_token_counts[model]
-        if request["inline_audio"] and "messages" in request_body:
+        if chat_audio:
             return _chat_audio_count(request_body, model, route, llm_router, team_id, shapes)
         return count_input_tokens_for_model(request_body=request_body, model=model)
 
     def candidates(model: str, shapes: _ModelShapes, offset: int) -> Iterable[_BoundModel]:
         counted: Final = counted_input(model, shapes)
         caps: Final = _output_caps(body, route, shapes.serving, llm_router)
-        yield _BoundModel(
-            counted_input=counted, **caps, shapes=tuple(_offset_shape(shape, offset) for shape in shapes.shapes)
+        costs: Final = tuple(_offset_shape(shape, offset) for shape in shapes.shapes)
+        if counted is None or not chat_audio or not any(map(has_audio_input_rate, shapes.rows)):
+            yield _BoundModel(counted_input=counted, **caps, shapes=costs)
+            return
+        counts: Final = (
+            _deployment_audio_counts(body.get("messages"), counted, shapes.audio_backends)
+            if shapes.audio_backends
+            else (counted,) * len(shapes.serving)
         )
-        if counted is None or not request["inline_audio"] or "messages" not in request_body:
-            return
-        if not any(map(has_audio_input_rate, shapes.rows)):
-            return
+        if shapes.audio_backends:
+            for tokens, cost in zip(counts, costs, strict=True):
+                yield _BoundModel(counted_input=tokens, **caps, shapes=(cost,))
+        else:
+            yield _BoundModel(counted_input=counted, **caps, shapes=costs)
         # Select the tier by duration before applying the serialized floor to text-only prices.
         text_shapes: Final = tuple(
-            shape
-            for deployment in shapes.serving
-            if (shape := _text_priced_audio_shape(deployment.model_info, counted)) is not None
+            (tokens, shape)
+            for deployment, tokens in zip(shapes.serving, counts, strict=True)
+            if (shape := _text_priced_audio_shape(deployment.model_info, tokens)) is not None
         )
         if text_shapes:
             names: Final = models_counted_for(model, llm_router, team_id)
             pdfs: Final = _chat_pdf_files(request_body, route)
             floor: Final = serialized_chat_tokens(names, body.get("messages"), pdfs)
-            yield _BoundModel(counted_input=max(counted, floor), **caps, shapes=text_shapes)
+            for tokens, shape in text_shapes:
+                yield _BoundModel(counted_input=max(tokens, floor), **caps, shapes=(shape,))
 
     document: Final = _BoundDocument(
         models=tuple(chain.from_iterable(map(candidates, models, per_model, offsets))), request=request
@@ -1567,23 +1598,35 @@ def _output_caps(
     )
 
 
-def _model_shapes(model: str, llm_router: Router | None) -> _ModelShapes:
+def _model_shapes(
+    model: str, llm_router: Router | None, *, chat_audio: bool = False, team_id: str | None = None
+) -> _ModelShapes:
     """Cost shapes to estimate a request against for one model group.
 
     Reservation runs before routing, so the deployment that will serve the request
     is unknown. Rather than guess, we estimate the cost against every eligible
-    pricing shape in the group (the group's flat rates plus each deployment's
-    tiered table) and let the caller reserve the maximum, so a cheaper sibling
-    deployment can never leave the request under-reserved.
+    pricing shape in the group and reserve the maximum. Chat audio pairs each
+    deployment's token count with its own rates before choosing a tier.
     """
     try:
-        base: Final = _get_model_cost_info(model=model, llm_router=llm_router)
+        deployments: Final = _get_serving_deployments(model, llm_router, team_id, chat_audio=chat_audio)
+        rows: Final = tuple(deployment.model_info for deployment in deployments)
+        if chat_audio and deployments:
+            backends: Final = tuple(deployment_backend_model(item.deployment) or model for item in deployments)
+            rates: Final = frozenset(audio_token_rate((name,), None) for name in backends)
+            return _ModelShapes(
+                shapes=tuple(
+                    _CostShape(flat=_InfoRow({"from": "row", "row": index}), tiers=None, deployments=())
+                    for index in range(len(rows))
+                ),
+                rows=rows,
+                serving=tuple(deployments),
+                audio_backends=backends if len(rates) > 1 else (),
+            )
+        base: Final = _get_model_cost_info(model=model, llm_router=llm_router, team_id=team_id)
         if base is None:
             return _NO_SHAPES
-        deployments: Final = _get_serving_deployments(model=model, llm_router=llm_router)
-        tiered_tables: Final = _get_deployment_tiered_pricing_tables(
-            tuple(deployment.model_info for deployment in deployments)
-        )
+        tiered_tables: Final = _get_deployment_tiered_pricing_tables(rows)
     except Exception:
         verbose_proxy_logger.debug(
             "Unable to load model cost info for budget reservation",
@@ -1639,9 +1682,14 @@ def _deployment_price_rows(model_info: Mapping[str, object]) -> tuple[Mapping[st
 def _get_model_cost_info(
     model: str,
     llm_router: Router | None,
+    team_id: str | None = None,
 ) -> ModelGroupInfo | Mapping[str, object] | None:
     if llm_router is not None:
-        model_group_info: Final = llm_router.registry().group(model, field="cached_info")
+        model_group_info: Final = (
+            llm_router.registry().group(model, team_id=team_id)
+            if team_id is not None
+            else llm_router.registry().group(model, field="cached_info")
+        )
         if model_group_info is not None:
             return model_group_info
     return dict(litellm.get_model_info(model=model))
@@ -1650,31 +1698,76 @@ def _get_model_cost_info(
 @dataclass(frozen=True, slots=True)
 class _ServingDeployment:
     model_info: Mapping[str, object]
-    deployment: DeploymentTypedDict | None = None
+    deployment: Mapping[str, object] | None = None
+
+
+def _effective_audio_tier(previous: Mapping[str, float], current: Mapping[str, float]) -> Mapping[str, float]:
+    output: Final = current.get("output_cost_per_token")
+    return {
+        **previous,
+        **({"output_cost_per_reasoning_token": output} if output is not None else {}),
+        **current,
+    }
+
+
+def _audio_price_tiers(pricing: DeploymentPricing) -> Sequence[Mapping[str, object]]:
+    tiers: Final = sorted(pricing.tiered_pricing, key=lambda tier: tier.range[0])
+    # Billing picks the latest reached price per meter, but bound reads only the selected tier.
+    tier_keys: Final = frozenset(chain.from_iterable(tier.costs for tier in tiers))
+    defaults: Final[Mapping[str, float]] = {
+        key: rate
+        for key, rate in pricing.costs.items()
+        if key == "input_cost_per_audio_token"
+        or (key in _OUTPUT_RATE_FIELDS and key not in tier_keys and "output_cost_per_token" not in tier_keys)
+    }
+    rates: Final = accumulate((tier.costs for tier in tiers), _effective_audio_tier, initial=defaults)
+    return [{"range": list(tier.range), **costs} for tier, costs in zip(tiers, islice(rates, 1, None), strict=True)]
 
 
 def _deployment_model_info(
-    deployment: DeploymentTypedDict,
-    llm_router: Router,
+    deployment: Mapping[str, object], llm_router: Router, *, chat_audio: bool
 ) -> Mapping[str, object] | None:
-    model_id: Final = _get_value(_get_value(deployment, "model_info"), "id")
-    backend_model: Final = _get_value(_get_value(deployment, "litellm_params"), "model")
+    model_id: Final = _get_value(deployment.get("model_info"), "id")
+    params: Final = deployment.get("litellm_params")
+    backend_model: Final = _get_value(params, "model")
     if not isinstance(model_id, str) or not isinstance(backend_model, str):
         return None
-    return llm_router.registry().deployment_model_info(model_id, backend_model, cached=True)
+    info: Final = llm_router.registry().deployment_model_info(model_id, backend_model, cached=True)
+    if not chat_audio or info is None:
+        return info
+    hint: Final = _get_value(params, "custom_llm_provider")
+    try:
+        model, provider = resolve_model_and_provider_for_metadata(
+            backend_model, hint if isinstance(hint, str) else None
+        )
+    except BadRequestError:
+        return info
+    location: Final = resolve_vertex_location_for_cost(provider, as_str_mapping(params), None, model)
+    pricing: Final = deployment_pricing(provider, model_id, backend_model, info, location)
+    if pricing is None:
+        return info
+    facts: Final = {key: value for key, value in info.items() if "cost" not in key}
+    return {**facts, **pricing.costs, "tiered_pricing": _audio_price_tiers(pricing)}
 
 
 def _get_serving_deployments(
     model: str,
     llm_router: Router | None,
+    team_id: str | None,
+    *,
+    chat_audio: bool,
 ) -> Sequence[_ServingDeployment]:
     if llm_router is None:
         return ()
-    deployments: Final = llm_router.registry().deployments(model) or []
+    deployments: Final = (
+        routed_deployments(model, llm_router, team_id)
+        if chat_audio
+        else llm_router.registry().deployments(model, team_id=team_id) or ()
+    )
     return tuple(
         _ServingDeployment(model_info=model_info, deployment=deployment)
         for deployment in deployments
-        if (model_info := _deployment_model_info(deployment, llm_router)) is not None
+        if (model_info := _deployment_model_info(deployment, llm_router, chat_audio=chat_audio)) is not None
     )
 
 
@@ -1723,7 +1816,13 @@ async def count_request_input_tokens(
         return MappingProxyType(
             {
                 model: await asyncio.to_thread(
-                    _chat_audio_count, request_body, model, route, llm_router, team_id, _model_shapes(model, llm_router)
+                    _chat_audio_count,
+                    request_body,
+                    model,
+                    route,
+                    llm_router,
+                    team_id,
+                    _model_shapes(model, llm_router, chat_audio=True, team_id=team_id),
                 )
                 for model in models
             }
@@ -1920,8 +2019,8 @@ def _deployment_receives(
 def _deployment_dropped_fields(deployment: _ServingDeployment) -> frozenset[str]:
     if deployment.deployment is None:
         return frozenset()
-    litellm_params: Final = deployment.deployment["litellm_params"]
-    if _get_value(litellm_params, "additional_drop_params") is None:
+    litellm_params: Final = as_str_mapping(deployment.deployment["litellm_params"])
+    if litellm_params is None or litellm_params.get("additional_drop_params") is None:
         return frozenset()
     return drop_policy(litellm_params).additional_drop_params
 

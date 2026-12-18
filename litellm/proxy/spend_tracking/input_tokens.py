@@ -29,7 +29,7 @@ from litellm.google_genai.adapters.transformation import (
     genai_media_part,
     generate_content_body_to_completion,
 )
-from litellm.litellm_core_utils.audio_utils.utils import audio_duration_tokens
+from litellm.litellm_core_utils.audio_utils.utils import audio_duration_tokens, audio_token_rate
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.deployment_pricing import (
     deployment_backend_models,
@@ -231,17 +231,17 @@ def models_counted_for(model: str, llm_router: Router | None, team_id: str | Non
     name `/v1/messages/count_tokens` counts with. Any other deployment counts as the requested name with the encoding
     tiktoken gives that name as written, without loading its vendor's tokenizer. A name no deployment serves counts as
     written."""
-    deployments: Final = _routed_deployments(model, llm_router, team_id) if llm_router else ()
+    deployments: Final = routed_deployments(model, llm_router, team_id) if llm_router else ()
     return tuple(dict.fromkeys(_counted_name(model, deployment) for deployment in deployments)) or (model,)
 
 
 def models_served_for(model: str, llm_router: Router | None, team_id: str | None) -> tuple[str, ...]:
     """The backend models routing can send a request for `model` from `team_id` to, else `model` itself."""
-    deployments: Final = _routed_deployments(model, llm_router, team_id) if llm_router else ()
+    deployments: Final = routed_deployments(model, llm_router, team_id) if llm_router else ()
     return tuple(dict.fromkeys(filter(None, deployment_backend_models(deployments)))) or (model,)
 
 
-def _routed_deployments(model: str, llm_router: Router, team_id: str | None) -> Sequence[object]:
+def routed_deployments(model: str, llm_router: Router, team_id: str | None) -> Sequence[Mapping[str, object]]:
     registry: Final = llm_router.registry()
     resolved: Final = registry.resolve(model, kind="alias") or model
     routing_group: Final = registry.routing_group(resolved)
@@ -328,9 +328,14 @@ def count_input_tokens_for_model(
                 )
             if not messages_contain_input_audio_content_blocks(messages):
                 return counted
-            own_audio: Final = input_audio_tokens(model, messages)
-            served_audio: Final = max((input_audio_tokens(name, messages) for name in served_models), default=own_audio)
-            adjusted: Final = counted - own_audio + served_audio
+            highest_rate_model: Final = max(
+                served_models, key=lambda name: audio_token_rate((name,), None), default=model
+            )
+            adjusted: Final = (
+                counted
+                if audio_token_rate((highest_rate_model,), None) == audio_token_rate((model,), None)
+                else counted - input_audio_tokens(model, messages) + input_audio_tokens(highest_rate_model, messages)
+            )
             return adjusted if chat_audio_priced else max(adjusted, _count_text_tokens(model=model, text=messages))
         if "prompt" in request_body:
             return _count_text_tokens(model=model, text=request_body.get("prompt"))

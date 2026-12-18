@@ -40,7 +40,6 @@ from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_me
 from litellm.litellm_core_utils.token_counter import (
     deployment_openai_model,
     estimate_media_block_tokens,
-    input_audio_tokens,
     messages_contain_input_audio_content_blocks,
     pdf_page_pricing,
     reads_pdf_pages,
@@ -174,9 +173,9 @@ async def _count_group(
             python=python,
         )
     except (RuntimeError, ValueError) as error:
-        from litellm.rust_bridge.fork_guard import ForkedAfterNativeRuntimeStarted, ProcessReservedForForking
+        from litellm.rust_bridge.fork_guard import ForkedAfterRustRuntimeStarted, ProcessReservedForForking
 
-        if isinstance(error, (ForkedAfterNativeRuntimeStarted, ProcessReservedForForking)):
+        if isinstance(error, (ForkedAfterRustRuntimeStarted, ProcessReservedForForking)):
             raise
         verbose_proxy_logger.debug("Rust token counter (%s) failed, counting in Python: %s", tokenizer, error)
         return await python()
@@ -295,9 +294,14 @@ def _served_by_openai(deployment: object) -> bool:
     return served_provider == "openai"
 
 
+def _as_object(value: object) -> object:
+    return value
+
+
 def count_input_tokens_for_model(request_body: dict, model: str, served_models: Sequence[str] = ()) -> int | None:
     try:
         if "messages" in request_body:
+            messages: Final = _as_object(request_body.get("messages"))
             try:
                 counted: Final = litellm.token_counter(
                     model=model,
@@ -305,14 +309,12 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
                     tools=request_body.get("tools"),
                     tool_choice=request_body.get("tool_choice"),
                 )
-                if not served_models:
-                    return counted
-                messages: Final = REQUEST_BODY_FIELDS.validate_python(request_body).get("messages")
-                own_audio: Final = input_audio_tokens(model, messages)
-                served_audio: Final = max(input_audio_tokens(served, messages) for served in served_models)
-                return counted - own_audio + served_audio
             except ValueError:
-                return _count_text_tokens(model=model, text=request_body.get("messages"))
+                return _count_text_tokens(model=model, text=messages)
+            # this reservation prices audio tokens at the text rate, so audio keeps the larger serialized reservation
+            if messages_contain_input_audio_content_blocks(messages):
+                return max(counted, _count_text_tokens(model=model, text=messages))
+            return counted
         if "prompt" in request_body:
             return _count_text_tokens(model=model, text=request_body.get("prompt"))
         if "input" in request_body:

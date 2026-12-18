@@ -27,11 +27,13 @@ if TYPE_CHECKING:
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
 from litellm.proxy.management_endpoints.common_utils import validate_budget_duration
+from litellm.proxy.management_endpoints.key_management_endpoints import require_model_max_budget_license
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     handle_update_object_permission_common,
@@ -429,6 +431,7 @@ async def new_end_user(
         )
     try:
         ## VALIDATION ##
+        require_model_max_budget_license(data.model_max_budget)
         if data.default_model is not None:
             if llm_router is None:
                 raise HTTPException(
@@ -448,10 +451,13 @@ async def new_end_user(
         ## CREATE BUDGET ## if set
         _new_budget: Final = new_budget_request(data)
         if _new_budget is not None:
+            budget_fields: Final = _new_budget.model_dump(exclude_unset=True)
+            model_max_budget: Final[object] = budget_fields.get("model_max_budget")
             try:
                 budget_record: Final = await _typed_table(BudgetRepository(prisma_client)).create(
                     data={
-                        **prisma_client.jsonify_object(_new_budget.model_dump(exclude_unset=True)),
+                        **budget_fields,
+                        **({"model_max_budget": safe_dumps(model_max_budget)} if model_max_budget is not None else {}),
                         "created_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                         "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                     }

@@ -10,7 +10,7 @@ from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 from itertools import accumulate, chain, islice
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
@@ -59,11 +59,12 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     chat_template_tool_choice_tokens,
     chat_template_tool_section,
 )
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding, HuggingFace
-from litellm.litellm_core_utils.deployment_pricing import deployment_pricing_models
+from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models, deployment_pricing_models
 from litellm.litellm_core_utils.url_utils import safe_get
 from litellm.llms.custom_httpx.http_handler import get_httpx_client, header_value
 from litellm.rust_bridge.tokenizer import get_encoding
@@ -786,13 +787,36 @@ def _prices_embedding_media(
     return bool(models) and None not in scopes and ("whole_batch" not in scopes or embedding_input_is_all_media(value))
 
 
-def embedding_aware_token_count(
+def deployment_input_tokens(
     messages: Sequence[Mapping[str, str]] | None,
     text: str | list[str] | None,  # mutable-ok: litellm.token_counter only takes text as list[str]
-    media_models: Callable[[], Sequence[str]],
-) -> int:
-    embedding_text, media_tokens = split_embedding_input_tokens(text, media_models)
-    return litellm.token_counter(messages=messages, text=embedding_text) + media_tokens
+    deployments: Sequence[object],
+) -> Callable[[object], int]:
+    try:
+        embedding_text, media_tokens = split_embedding_input_tokens(
+            text, partial(deployment_backend_models, deployments)
+        )
+        shared: Final = litellm.token_counter(messages=messages, text=embedding_text) + media_tokens
+        clips: Final = input_audio_durations(messages)
+    except Exception:
+        return _no_input_tokens
+    if not clips:
+        return lambda _deployment: shared
+    return lambda deployment: shared + input_audio_rate_delta(clips, deployment_pricing_models(deployment))
+
+
+async def deployment_input_tokens_async(
+    messages: Sequence[Mapping[str, str]] | None,
+    text: str | list[str] | None,  # mutable-ok: litellm.token_counter only takes text as list[str]
+    deployments: Sequence[object],
+) -> Callable[[object], int]:
+    if messages_contain_input_audio_content_blocks(messages):
+        return await offload_token_count(deployment_input_tokens)(messages, text, deployments)
+    return deployment_input_tokens(messages, text, deployments)
+
+
+def _no_input_tokens(_deployment: object) -> int:
+    return 0
 
 
 TokenCounterFunction = Callable[[str], int]
@@ -1164,6 +1188,8 @@ def _count_messages(
                 pass
             elif key in ("tool_calls", "function_call"):
                 num_tokens += _count_function_call_tokens(key, value, message, params.count_function)
+            elif key == "tool_call_id" and isinstance(value, str):
+                num_tokens += params.count_function(value.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0])
             elif isinstance(value, str):
                 num_tokens += params.count_function(value)
                 if key == "name":
@@ -1194,6 +1220,7 @@ def _count_messages(
 
 
 _OBJECT_LIST: Final = TypeAdapter(list[object])
+REPLY_PRIMER_TOKENS: Final = 3
 
 
 def _compaction_summaries(provider_specific_fields: object) -> tuple[str, ...]:
@@ -1229,9 +1256,8 @@ def _count_extra(
         tool_section (Optional[ChatTemplateToolSection]): How the model's chat template renders tools, if known.
         tool_choice_tokens (Optional[ToolChoiceTokens]): What the model's chat template adds per tool choice, if any.
     """
-    reply_primer_tokens: Final = 3
     return (
-        reply_primer_tokens
+        REPLY_PRIMER_TOKENS
         + _count_tool_definitions(count_function, tools, includes_system_message, tool_section)
         + (_count_tool_choice(count_function, tool_choice, tool_choice_tokens) if tools else 0)
     )
@@ -1269,6 +1295,12 @@ def _count_tool_choice(
             return 0
 
 
+def chat_template_tool_choice_count(model: str, tool_choice: str | Mapping[str, object] | None) -> int:
+    tool_section: Final = chat_template_tool_section(model)
+    choice_tokens: Final = None if tool_section is None else chat_template_tool_choice_tokens(model, tool_section)
+    return _count_tool_choice(_get_count_function(model), tool_choice, choice_tokens)
+
+
 def _named_function_definitions(tools: Sequence[object]) -> Iterable[Mapping[str, object]]:
     return (function for function in _function_definitions(_tools_sent_as_functions(tools)) if function.get("name"))
 
@@ -1281,22 +1313,26 @@ def _without_false_strict(function: Mapping[str, object]) -> Mapping[str, object
     return {key: value for key, value in function.items() if key != "strict" or value}
 
 
-def _count_chat_template_tools(
-    count_function: TokenCounterFunction,
-    tools: Sequence[object],
-    includes_system_message: bool,
-    tool_section: ChatTemplateToolSection,
-) -> int:
+def chat_template_tool_schemas(tools: Sequence[object], tool_section: ChatTemplateToolSection) -> str | None:
     named_functions: Final = tuple(_named_function_definitions(tools))
     functions: Final = (
         tuple(map(_without_false_strict, named_functions))
         if tool_section.renders_strict_only_when_true
         else named_functions
     )
-    if not functions:
+    return tool_section.render_tool_schemas(functions) if functions else None
+
+
+def _count_chat_template_tools(
+    count_function: TokenCounterFunction,
+    tools: Sequence[object],
+    includes_system_message: bool,
+    tool_section: ChatTemplateToolSection,
+) -> int:
+    schemas: Final = chat_template_tool_schemas(tools, tool_section)
+    if schemas is None:
         return 0
     system_turn_tokens: Final = 0 if includes_system_message else tool_section.implicit_system_turn_tokens
-    schemas: Final = tool_section.render_tool_schemas(functions)
     return tool_section.preamble_tokens + system_turn_tokens + count_function(schemas)
 
 
@@ -1983,19 +2019,61 @@ def inline_pdf_token_delta(model: str, messages: object, pdf_pricing: PdfDocumen
     return inline_pdf_token_deltas(model, messages, (pdf_pricing,))[pdf_pricing]
 
 
+def without_input_audio(messages: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
+    """``messages`` as a provider that sends only their text receives them, for its prompt token estimate."""
+    return tuple(map(_message_without_input_audio, messages))
+
+
+def _message_without_input_audio(message: Mapping[str, object]) -> Mapping[str, object]:
+    parts: Final = as_object_list(message.get("content"))
+    if parts is None:
+        return message
+    return {**message, "content": [part for part in parts if (as_str_mapping(part) or {}).get("type") != "input_audio"]}
+
+
+def input_audio_durations(messages: object) -> tuple[float, ...]:
+    from litellm.litellm_core_utils.audio_utils.utils import audio_duration_seconds
+
+    if litellm.disable_token_counter is True:
+        return ()
+    clips: Final = (_block_str_field(block, "input_audio", "data") for block in _input_audio_blocks(messages))
+    durations: Final = (audio_duration_seconds(clip) for clip in clips if clip)
+    return tuple(seconds for seconds in durations if seconds is not None)
+
+
 def input_audio_tokens(model: str | None, messages: object) -> int:
+    """The part of ``token_counter(model=model, messages=messages)`` that counts the messages' ``input_audio`` clips."""
     if litellm.disable_token_counter is True:
         return 0
     models: Final = (model,) if model else ()
     return sum(estimate_media_block_tokens(block, models, None) for block in _input_audio_blocks(messages))
 
 
+def input_audio_rate_delta(durations: Sequence[float], models: Sequence[str]) -> int:
+    """The tokens clips this long add at the models' audio rate over the rate ``token_counter`` counts them at with
+    no model."""
+    from litellm.litellm_core_utils.audio_utils.utils import (
+        AUDIO_TOKENS_PER_SECOND,
+        audio_seconds_tokens,
+        audio_token_rate,
+    )
+
+    rate: Final = audio_token_rate(models, None)
+    return sum(
+        audio_seconds_tokens(seconds, rate) - audio_seconds_tokens(seconds, AUDIO_TOKENS_PER_SECOND)
+        for seconds in durations
+    )
+
+
+_MEDIA_BLOCK_TYPES: Final = frozenset({"image_url", "image", "input_audio", "file", "document"})
+
+
+def message_has_media(message: object) -> bool:
+    return any(block.get("type") in _MEDIA_BLOCK_TYPES for block in _counted_blocks((message,)))
+
+
 def _input_audio_blocks(messages: object) -> Iterator[Mapping[str, object]]:
     return (block for block in _counted_blocks(messages) if block.get("type") == "input_audio")
-
-
-def messages_contain_input_audio_content_blocks(messages: object) -> bool:
-    return next(_input_audio_blocks(messages), None) is not None
 
 
 def _inline_pdf_data_urls(messages: object) -> Iterator[str]:
@@ -2246,8 +2324,19 @@ _TEXT_FIELD_BY_BLOCK_TYPE: Final = MappingProxyType(
 
 
 def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCounterFunction) -> int:
+    """Anthropic tool-search pointer to a deferred tool, whose definition the ``tools`` param already counts."""
     tool_name: Final = str(c.get("tool_name") or "")
     return count_function(tool_name) if tool_name else 0
+
+
+def messages_contain_input_audio_content_blocks(messages: object) -> bool:
+    return next(_input_audio_blocks(messages), None) is not None
+
+
+def batch_entry_contains_input_audio_content_blocks(entry: Mapping[str, object]) -> bool:
+    """True when a batch input row's ``body.messages`` carries an ``input_audio`` block."""
+    body: Final = as_str_mapping(entry.get("body"))
+    return body is not None and messages_contain_input_audio_content_blocks(body.get("messages"))
 
 
 def _is_text_block(block: object) -> bool:
@@ -2447,8 +2536,8 @@ def _format_single_function_definition(function: Mapping[str, object]) -> tuple[
     if not function_name:
         return ()
     function_description: Final = function.get("description")
-    parameters_value: Final = function.get("parameters") or function.get("parametersJsonSchema") or {}
-    parameters: Final = parameters_value if isinstance(parameters_value, Mapping) else {}
+    parameters_value: Final = function.get("parameters") or function.get("parametersJsonSchema")
+    parameters: Final = as_str_mapping(parameters_value) or {}
     properties: Final = parameters.get("properties")
     if isinstance(properties, Mapping) and properties:
         return (
@@ -2470,7 +2559,7 @@ def _format_object_parameters(parameters: Mapping[str, object], indent: int) -> 
     if not isinstance(properties, Mapping) or not properties:
         return ""
     required: Final = parameters.get("required")
-    required_params: Final = tuple(required) if isinstance(required, list) else ()
+    required_params: Final = tuple(as_object_list(required) or ())
     lines: Final[list[str]] = []
     for key, props in properties.items():
         description = props.get("description") if isinstance(props, Mapping) else None

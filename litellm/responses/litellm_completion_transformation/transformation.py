@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from itertools import accumulate, chain, groupby, takewhile
+from itertools import accumulate, chain, groupby, islice, takewhile
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -1124,6 +1124,32 @@ def _with_stored_compaction_as_summary(message: SessionMessage) -> tuple[Session
     return (summary_message, answer) if answer.content or answer.tool_calls else (summary_message,)
 
 
+def _without_stored_call_wrappers(
+    current: Sequence[_MessageT], history: Sequence[SessionMessage]
+) -> Iterator[_MessageT]:
+    answered: Final = tuple(takewhile(lambda message: _message_field(message, "role") == "tool", reversed(history)))
+    preceding: Final = islice(reversed(history), len(answered), None)
+    assistants: Final = takewhile(lambda message: _message_field(message, "role") == "assistant", preceding)
+    stored_calls: Final = chain.from_iterable(map(_assistant_tool_calls, assistants))
+    pending: Final = frozenset(_str_field(call, "id") for call in stored_calls).difference(
+        map(_tool_output_call_id, answered)
+    )
+    if not pending:
+        yield from current
+        return
+    for index, message in enumerate(current):
+        if _message_field(message, "role") == "tool":
+            yield message
+            continue
+        match _message_fields(message):
+            case {"role": "assistant", "tool_calls": [{"id": str(call_id)}]} as wrapper if len(wrapper) == 2:
+                answer: Final = _tool_output_call_id(current[index + 1]) if index + 1 < len(current) else None
+                if call_id and call_id in pending and answer == call_id:
+                    continue
+        yield from current[index:]
+        return
+
+
 def _call_ids_a_tool_output_can_answer(
     latest: frozenset[str], previous_and_message: tuple[object, object]
 ) -> frozenset[str]:
@@ -1147,14 +1173,24 @@ def with_unpaired_tool_outputs_as_user_turns(
     answerable: Final = tuple(
         accumulate(zip((None, *messages), messages), _call_ids_a_tool_output_can_answer, initial=frozenset[str]())
     )
-    return tuple(
+    converted: Final = tuple(
         _tool_output_as_user_turn(message) if _answers_no_call(message, answerable[index]) else message
         for index, message in enumerate(messages)
     )
+    if all(before is after for before, after in zip(messages, converted, strict=True)):
+        return converted
+    runs: Final = groupby(range(len(messages)), key=lambda i: _message_field(messages[i], "role") == "tool")
+    ordered: Final = (
+        sorted(indices, key=lambda i: _message_field(converted[i], "role") != "tool") if tools else tuple(indices)
+        for tools, indices in runs
+    )
+    return tuple(converted[index] for index in chain.from_iterable(ordered))
 
 
-def _call_ids_with_a_tool_output(messages: Sequence[object]) -> frozenset[str]:
-    return frozenset(filter(None, map(_tool_output_call_id, messages)))
+def _call_ids_with_a_tool_output(messages: Sequence[object], assistant_idx: int) -> frozenset[str]:
+    following: Final = (messages[i] for i in range(assistant_idx + 1, len(messages)))
+    outputs: Final = takewhile(lambda message: _message_field(message, "role") == "tool", following)
+    return frozenset(filter(None, map(_tool_output_call_id, outputs)))
 
 
 def _as_user_content_part(part: object) -> object:
@@ -2180,7 +2216,7 @@ class LiteLLMCompletionResponsesConfig:
         new_messages: Final = (
             with_stored_calls_the_input_answers(_messages[instructions_end:], session_history)
             if input_replaces_history
-            else _messages[instructions_end:]
+            else tuple(_without_stored_call_wrappers(_messages[instructions_end:], replayed_messages))
         )
         request_tools: Final = _OBJECT_LIST_ADAPTER.validate_python(request_fields.get("tools") or [])
         mark_rules: Final = _item_mark_rules(model, provider, request_tools, request_kwargs)
@@ -2725,10 +2761,12 @@ class LiteLLMCompletionResponsesConfig:
         ],
         current_idx: int,
     ) -> int | None:
-        """Find the index of the previous assistant message."""
+        """Find the assistant immediately preceding this run of tool outputs."""
         for j in range(current_idx - 1, -1, -1):
             if messages[j].get("role") == "assistant":
                 return None if carries_only_compaction(messages[j]) else j
+            if messages[j].get("role") != "tool":
+                return None
         return None
 
     @staticmethod
@@ -2964,7 +3002,7 @@ class LiteLLMCompletionResponsesConfig:
             if not tool_call_id and prev_assistant_idx is not None:
                 prev_assistant = fixed_messages[prev_assistant_idx]
                 tool_call_id = LiteLLMCompletionResponsesConfig._recover_tool_call_id_from_assistant(
-                    prev_assistant, _call_ids_with_a_tool_output(fixed_messages[prev_assistant_idx + 1 : i])
+                    prev_assistant, _call_ids_with_a_tool_output(fixed_messages, prev_assistant_idx)
                 )
                 if tool_call_id:
                     # Type-safe way to set tool_call_id on tool message

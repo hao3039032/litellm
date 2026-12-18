@@ -9694,6 +9694,93 @@ def test_a_tool_output_that_answers_no_call_reaches_the_model_as_a_user_turn(
     assert _roles_and_texts(chat_request["messages"]) == expected
 
 
+@pytest.mark.parametrize(
+    ("calls", "sent", "expected"),
+    (
+        (("call_A", "call_B"), (None, "call_A"), (("tool", "call_B"), ("tool", "call_A"))),
+        (("call_A", "call_B"), ("call_A", None), (("tool", "call_A"), ("tool", "call_B"))),
+        (("call_A", "call_B"), (None, None), (("tool", "call_A"), ("tool", "call_B"))),
+        (("call_A",), (None, "call_A"), (("tool", "call_A"), ("user", None))),
+        (("call_A",), ("call_A", None), (("tool", "call_A"), ("user", None))),
+    ),
+    ids=("explicit-last", "explicit-first", "both-missing", "only-call-reserved", "only-call-answered"),
+)
+@pytest.mark.parametrize("cached", (False, True), ids=("cache-miss", "cache-hit"))
+def test_stored_follow_up_assigns_missing_ids_only_to_unanswered_calls(
+    calls: tuple[str, ...], sent: tuple[str | None, ...], expected: tuple[tuple[str, str | None], ...], cached: bool
+) -> None:
+    tool_calls: Final = [
+        {"type": "function", "id": name, "function": {"name": "lookup", "arguments": "{}"}} for name in calls
+    ]
+
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[{"role": "user", "content": "Check"}, {"role": "assistant", "tool_calls": tool_calls}],
+            litellm_session_id=None,
+        )
+
+    items: Final = cast(
+        ResponseInputParam,
+        [{"type": "function_call_output", "call_id": key, "output": str(i)} for i, key in enumerate(sent)],
+    )
+    if cached:
+        TOOL_CALLS_CACHE.set_cache(key=calls[0], value=tool_calls[0])
+    try:
+        chat: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model=_CLAUDE_ON_BEDROCK,
+            input=items,
+            responses_api_request={"previous_response_id": "resp_stored"},
+            custom_llm_provider="bedrock",
+        )
+        request: Final = asyncio.run(
+            LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+                previous_response_id="resp_stored",
+                litellm_completion_request=chat,
+                instructions=None,
+                session_lookup=session_lookup,
+                request_input=items,
+            )
+        )
+    finally:
+        if cached:
+            TOOL_CALLS_CACHE.delete_cache(key=calls[0])
+    results: Final = TypeAdapter(list[dict[str, object]]).validate_python(request["messages"])[2:]
+    assert tuple((result["role"], result.get("tool_call_id")) for result in results) == expected
+    contents: Final = ["1", "0"] if len(calls) == 1 and sent[0] is None else ["0", "1"]
+    assert [content for _, content in _roles_and_texts(results)] == contents
+    wire: Final = anthropic_messages_pt(request["messages"], model=_CLAUDE_ON_BEDROCK, llm_provider="anthropic")
+    assert tuple(part["type"] for part in wire[-1]["content"]) == (
+        ("tool_result", "text") if len(calls) == 1 else ("tool_result", "tool_result")
+    )
+
+
+def test_stored_tool_outputs_do_not_reserve_call_ids_in_another_turn() -> None:
+    call: Final = {"type": "function", "id": "call_A", "function": {"name": "lookup", "arguments": "{}"}}
+    assistant: Final = {"role": "assistant", "tool_calls": [call]}
+    messages: Final = _replayed_messages_from(
+        [
+            assistant,
+            {"role": "tool", "tool_call_id": "", "content": "first"},
+            {"role": "user", "content": "again"},
+            assistant,
+        ],
+        {"role": "tool", "tool_call_id": "call_A", "content": "second"},
+    )
+    assert [(item["content"], item["tool_call_id"]) for item in messages if item["role"] == "tool"] == [
+        ("first", "call_A"),
+        ("second", "call_A"),
+    ]
+
+
+def test_missing_tool_id_cannot_answer_a_call_before_an_intervening_user_turn() -> None:
+    call: Final = {"type": "function", "id": "call_A", "function": {"name": "lookup", "arguments": "{}"}}
+    messages: Final = _replayed_messages_from(
+        [{"role": "assistant", "tool_calls": [call]}, {"role": "user", "content": "next"}],
+        {"role": "tool", "tool_call_id": "", "content": "follow-up"},
+    )
+    assert _roles_and_texts(messages)[-1] == ("user", "follow-up")
+
+
 def test_a_tool_output_with_no_call_id_on_a_stored_follow_up_reaches_the_model_as_a_user_turn() -> None:
     async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
         return ChatCompletionSession(

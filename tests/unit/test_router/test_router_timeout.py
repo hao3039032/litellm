@@ -1233,7 +1233,7 @@ async def test_stream_ttft_miss_after_message_start_bills_the_cut_attempts_promp
     assert failure_log.failures == (("ttft-primary", 500),)
 
 
-def _ttft_web_search_answer(text: str) -> tuple[bytes, bytes]:
+def _ttft_server_tool_answer(text: str, tool: str) -> tuple[bytes, bytes]:
     searching: Final = _ttft_anthropic_frame(
         "message_start",
         message={
@@ -1246,14 +1246,19 @@ def _ttft_web_search_answer(text: str) -> tuple[bytes, bytes]:
     ) + _ttft_anthropic_frame(
         "content_block_start",
         index=0,
-        content_block={"type": "server_tool_use", "id": "srvtoolu_ttft", "name": "web_search", "input": {}},
+        content_block={"type": "server_tool_use", "id": "srvtoolu_ttft", "name": tool, "input": {}},
+    )
+    result: Final = (
+        {"type": "bash_code_execution_result", "stdout": "ok", "stderr": "", "return_code": 0, "content": []}
+        if tool == "bash_code_execution"
+        else []
     )
     results_then_answer: Final = (
         _ttft_anthropic_frame("content_block_stop", index=0)
         + _ttft_anthropic_frame(
             "content_block_start",
             index=1,
-            content_block={"type": "web_search_tool_result", "tool_use_id": "srvtoolu_ttft", "content": []},
+            content_block={"type": f"{tool}_tool_result", "tool_use_id": "srvtoolu_ttft", "content": result},
         )
         + _ttft_anthropic_frame("content_block_stop", index=1)
         + _ttft_anthropic_frame("content_block_start", index=2, content_block={"type": "text", "text": ""})
@@ -1267,22 +1272,19 @@ def _ttft_web_search_answer(text: str) -> tuple[bytes, bytes]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("endpoint", ("chat/completions", "messages", "responses"))
-async def test_stream_ttft_counts_a_server_web_search_as_first_output(
+@pytest.mark.parametrize("tool", ("web_search", "bash_code_execution"))
+async def test_stream_ttft_counts_a_server_tool_as_first_output(
     endpoint: str,
+    tool: str,
     stream_clock: _ManualClock,
     respx_mock: respx.MockRouter,
     ttft_httpx_transport: None,
 ) -> None:
-    searching, results_then_answer = _ttft_web_search_answer("primary")
+    started, results_then_answer = _ttft_server_tool_answer("primary", tool)
     fallback_opening, fallback_rest = _ttft_messages_answer("fallback", 50)
-
-    async def searches_past_the_deadline(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200, stream=_TTFTByteStream(stream_clock, ((0.0, searching), (0.3, results_then_answer)))
-        )
-
+    stream: Final = _TTFTByteStream(stream_clock, ((0.0, started), (0.3, results_then_answer)))
     route: Final = respx_mock.post(host="ttft.invalid").mock(
-        side_effect=[searches_past_the_deadline, httpx.Response(200, content=fallback_opening + fallback_rest)]
+        side_effect=[httpx.Response(200, stream=stream), httpx.Response(200, content=fallback_opening + fallback_rest)]
     )
     router: Final = _ttft_router(messages=True) if endpoint == "messages" else _ttft_router("anthropic")
     assert await _ttft_answer_text(router, endpoint) == "primary"
@@ -2176,11 +2178,64 @@ async def test_stream_ttft_responses_counts_a_finished_reasoning_item_as_output_
 
 
 @pytest.mark.asyncio
-async def test_stream_ttft_responses_counts_a_tool_call_announcement_as_output(
+async def test_stream_ttft_released_reasoning_prevents_text_continuation(
     stream_clock: _ManualClock,
     respx_mock: respx.MockRouter,
     ttft_httpx_transport: None,
 ) -> None:
+    primary: Final = (
+        _ttft_response_event("response.created", "primary")
+        + _ttft_output_item_event("response.output_item.added")
+        + _ttft_output_item_event("response.output_item.done")
+        + _ttft_response_event("response.output_text.delta", "primary")
+        + b'data: {"type":"error","code":"rate_limit_exceeded","message":"stream cut","sequence_number":3}\n\n'
+    )
+    route: Final = respx_mock.post("https://ttft.invalid/v1/responses").mock(
+        side_effect=[httpx.Response(200, content=primary), httpx.Response(200, content=_ttft_answer("responses", "b"))]
+    )
+    response: Final = await _ttft_router().aresponses(model="primary", input="hi", stream=True)
+    assert tuple([(await anext(response)).type for _ in range(4)]) == (
+        "response.created",
+        "response.output_item.added",
+        "response.output_item.done",
+        "response.output_text.delta",
+    )
+    with pytest.raises(litellm.RateLimitError, match="stream cut"):
+        await anext(response)
+    assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "item",
+    (
+        _TTFT_FUNCTION_CALL_ITEM,
+        {"type": "mcp_call", "id": "mcp-ttft", "server_label": "tools", "name": "lookup", "arguments": "{}"},
+        {"type": "web_search_call", "id": "ws-ttft", "action": {"type": "search", "query": "lookup"}},
+    ),
+    ids=("function", "mcp", "web-search"),
+)
+@pytest.mark.parametrize("slow_hook", (False, True), ids=("slow-provider", "slow-callback"))
+async def test_stream_ttft_responses_counts_a_tool_call_announcement_as_output(
+    item: Mapping[str, object],
+    slow_hook: bool,
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started: Final = asyncio.Event()
+
+    class WaitAtToolStart:
+        async def async_post_call_streaming_deployment_hook(
+            self, request_data: object, response_chunk: object, call_type: object
+        ) -> None:
+            if getattr(response_chunk, "type", None) == "response.output_item.added":
+                started.set()
+                if slow_hook:
+                    await stream_clock.elapse(0.3)
+
+    monkeypatch.setattr(litellm, "callbacks", [WaitAtToolStart()])
     route: Final = respx_mock.post("https://ttft.invalid/v1/responses").mock(
         side_effect=[
             httpx.Response(
@@ -2189,13 +2244,13 @@ async def test_stream_ttft_responses_counts_a_tool_call_announcement_as_output(
                     stream_clock,
                     (
                         (0.0, _ttft_response_event("response.created", "primary")),
-                        (0.01, _ttft_output_item_event("response.output_item.added", _TTFT_FUNCTION_CALL_ITEM)),
                         (
-                            0.3,
-                            _ttft_output_item_event(
-                                "response.output_item.done",
-                                {**_TTFT_FUNCTION_CALL_ITEM, "arguments": "{}", "status": "completed"},
-                            ),
+                            0.01,
+                            _ttft_output_item_event("response.output_item.added", {**item, "status": "in_progress"}),
+                        ),
+                        (
+                            0.0 if slow_hook else 0.3,
+                            _ttft_output_item_event("response.output_item.done", {**item, "status": "completed"}),
                         ),
                         (0.0, _ttft_response_event("response.completed", "primary")),
                     ),
@@ -2207,6 +2262,7 @@ async def test_stream_ttft_responses_counts_a_tool_call_announcement_as_output(
     router: Final = _ttft_router()
     response: Final = await router.aresponses(model="primary", input="hi", stream=True)
     events: Final = tuple([event async for event in response])
+    assert started.is_set()
     assert tuple(event.type for event in events) == (
         "response.created",
         "response.output_item.added",

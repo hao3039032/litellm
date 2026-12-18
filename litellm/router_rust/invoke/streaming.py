@@ -105,7 +105,7 @@ MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS: Final = 200
 MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS: Final = 200
 MAX_HELD_PRE_OUTPUT_CHAT_CHUNKS: Final = 200
 _RESPONSES_EMPTY_ANNOUNCEMENT_EVENT_TYPES: Final = frozenset(
-    {"response.output_item.added", "response.content_part.added", "response.reasoning_summary_part.added"}
+    {"response.content_part.added", "response.reasoning_summary_part.added"}
 )
 
 _RESPONSES_TERMINAL_EVENT_TYPES: Final = (
@@ -1993,12 +1993,14 @@ def _responses_parts_show_text(parts: object) -> bool:
 
 
 def _responses_event_is_model_output(item: object) -> bool:
-    from litellm.responses.streaming_iterator import PRE_OUTPUT_LIFECYCLE_EVENT_TYPES
+    from litellm.responses.streaming_iterator import PRE_OUTPUT_LIFECYCLE_EVENT_TYPES, is_tool_call_item_type
 
     event_type: Final = getattr(item, "type", None)
     if event_type in PRE_OUTPUT_LIFECYCLE_EVENT_TYPES or event_type in _RESPONSES_EMPTY_ANNOUNCEMENT_EVENT_TYPES:
         return False
     output_item: Final = getattr(item, "item", None)
+    if event_type == "response.output_item.added":
+        return is_tool_call_item_type(_responses_item_field(output_item, "type"))
     return (
         event_type != "response.output_item.done"
         or _responses_item_field(output_item, "type") != "reasoning"
@@ -2014,18 +2016,12 @@ def _responses_holds_before_output(
     return held_event_count < MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS and not timed_output(item)
 
 
-def _payload_type(payload: object) -> object:
-    if isinstance(payload, dict):
-        return payload.get("type")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # isinstance leaves the dict's type arguments unknown
-    return getattr(payload, "type", None)
-
-
 def _is_responses_non_text_output_event(event: object) -> bool:
     match getattr(event, "type", None):
         case "response.output_item.added" | "response.output_item.done":
-            return _payload_type(getattr(event, "item", None)) != "message"
+            return _responses_item_field(getattr(event, "item", None), "type") != "message"
         case "response.content_part.added" | "response.content_part.done":
-            return _payload_type(getattr(event, "part", None)) != "output_text"
+            return _responses_item_field(getattr(event, "part", None), "type") != "output_text"
         case (
             "response.created"
             | "response.queued"
@@ -2399,6 +2395,9 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
                     held = (*held, item)
                     continue
                 for held_event in held:
+                    forwarded_non_text_output = forwarded_non_text_output or _is_responses_non_text_output_event(
+                        held_event
+                    )
                     yield held_event
                 held = ()
                 output_started = True

@@ -78,6 +78,7 @@ from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.litellm_core_utils.token_counter import input_audio_tokens
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
+from litellm.llms.custom_httpx.stream_close import first_output_arrived
 from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
@@ -597,7 +598,10 @@ class BaseResponsesAPIStreamingIterator:
                     ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
                 ):
                     _item: Final[object] = getattr(openai_responses_api_chunk, "item", None)
-                    if getattr(_item, "type", None) in _CLIENT_RUN_TOOL_CALL_ITEM_TYPES:
+                    item_type: Final = _event_field(_item, "type")
+                    if is_tool_call_item_type(item_type):
+                        first_output_arrived()
+                    if isinstance(item_type, str) and item_type in _CLIENT_RUN_TOOL_CALL_ITEM_TYPES:
                         self._started_tool_call = True
                     if _item is not None:
                         ResponsesAPIRequestUtils.encode_container_id_on_output_item(
@@ -2023,6 +2027,10 @@ _CLIENT_RUN_TOOL_CALL_ITEM_TYPES: Final = frozenset(
         "apply_patch_call",
     }
 )
+
+
+def is_tool_call_item_type(kind: object) -> bool:
+    return isinstance(kind, str) and (kind.endswith("_call") or kind in _CLIENT_RUN_TOOL_CALL_ITEM_TYPES)
 
 
 def _answered_approval_ids(items: Iterable[Mapping[str, object]]) -> frozenset[str]:

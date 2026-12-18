@@ -46,6 +46,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_httpx_client,
 )
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
+from litellm.llms.custom_httpx.stream_close import first_output_arrived
 from litellm.types.llms.anthropic import (
     ContentBlockDelta,
     ContentBlockStart,
@@ -1171,6 +1172,7 @@ class ModelResponseIterator:
                     # for streaming; the full input arrives via input_json_delta
                     # and is assembled at content_block_stop.
                     if content_block_start["content_block"]["type"] == "server_tool_use":
+                        first_output_arrived()
                         self._current_server_tool_id = content_block_start["content_block"]["id"]
                         self._current_server_tool_name = _stream_tool_name
                         tool_input: Final = content_block_start["content_block"].get("input", {})

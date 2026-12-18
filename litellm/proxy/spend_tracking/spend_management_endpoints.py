@@ -56,6 +56,7 @@ from litellm.proxy.common_utils.client_disconnect import stops_when_client_disco
 from litellm.proxy.common_utils.openai_error_payload import error_status_code, openai_error_param, openai_error_type
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.spend_tracking.committed_spend import committed_spend_tracked, drop_committed_spend
+from litellm.proxy.spend_tracking.input_tokens import has_audio_input_rate
 from litellm.proxy.spend_tracking.session_page import (
     AGENT_CALL_TYPE_SQL,
     MCP_CALL_TYPES_SQL,
@@ -167,13 +168,6 @@ def _registered_deployment(registry: _DeploymentRegistry[_DeploymentT], model: s
     )
     matches: Final = [deployment for deployment in registry.all() if deployment.get("model_name") == model_name]
     return matches[-1] if matches else None
-
-
-def _has_audio_input_rate(pricing: Mapping[str, object]) -> bool:
-    if pricing.get("input_cost_per_audio_token") is not None:
-        return True
-    tiers: Final = as_object_list(pricing.get("tiered_pricing")) or ()
-    return any((as_str_mapping(tier) or {}).get("input_cost_per_audio_token") is not None for tier in tiers)
 
 
 class _SpendLogsCountRow(TypedDict):
@@ -2506,7 +2500,7 @@ async def calculate_spend(request: SpendCalculateRequest):
                     and messages_contain_input_audio_content_blocks(messages)
                     else None
                 )
-                audio_pricing: Final = pricing if pricing and _has_audio_input_rate(pricing) else None
+                audio_pricing: Final = pricing if pricing and has_audio_input_rate(pricing) else None
                 _cost = completion_cost(
                     model=_litellm_model_name,
                     messages=messages,

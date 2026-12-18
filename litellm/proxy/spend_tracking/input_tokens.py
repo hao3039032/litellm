@@ -40,6 +40,7 @@ from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_me
 from litellm.litellm_core_utils.token_counter import (
     deployment_openai_model,
     estimate_media_block_tokens,
+    input_audio_tokens,
     messages_contain_input_audio_content_blocks,
     pdf_page_pricing,
     reads_pdf_pages,
@@ -63,6 +64,7 @@ from litellm.utils import ProviderConfigManager
 
 if TYPE_CHECKING:
     from litellm.router import Router
+    from litellm.types.llms.openai import ChatCompletionToolParam
 
 TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS: Final = 30_000
 
@@ -101,6 +103,13 @@ def _responses_input_has_media(value: object) -> bool:
         return False
     _, media = split_media_for_tpm(value)
     return bool(media)
+
+
+def has_audio_input_rate(pricing: Mapping[str, object]) -> bool:
+    if pricing.get("input_cost_per_audio_token") is not None:
+        return True
+    tiers: Final = as_object_list(pricing.get("tiered_pricing")) or ()
+    return any((as_str_mapping(tier) or {}).get("input_cost_per_audio_token") is not None for tier in tiers)
 
 
 def request_has_input_audio(request_body: Mapping[str, object]) -> bool:
@@ -298,7 +307,9 @@ def _as_object(value: object) -> object:
     return value
 
 
-def count_input_tokens_for_model(request_body: dict, model: str, served_models: Sequence[str] = ()) -> int | None:
+def count_input_tokens_for_model(
+    request_body: dict, model: str, served_models: Sequence[str] = (), *, chat_audio_priced: bool = False
+) -> int | None:
     try:
         if "messages" in request_body:
             messages: Final = _as_object(request_body.get("messages"))
@@ -310,25 +321,22 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
                     tool_choice=request_body.get("tool_choice"),
                 )
             except ValueError:
-                return _count_text_tokens(model=model, text=messages)
-            # this reservation prices audio tokens at the text rate, so audio keeps the larger serialized reservation
-            if messages_contain_input_audio_content_blocks(messages):
-                return max(counted, _count_text_tokens(model=model, text=messages))
-            return counted
+                if not chat_audio_priced:
+                    return _count_text_tokens(model=model, text=messages)
+                return _count_input_with_media(model, messages, served_models) + _chat_tool_tokens(
+                    model, messages, request_body.get("tools"), request_body.get("tool_choice")
+                )
+            if not messages_contain_input_audio_content_blocks(messages):
+                return counted
+            own_audio: Final = input_audio_tokens(model, messages)
+            served_audio: Final = max((input_audio_tokens(name, messages) for name in served_models), default=own_audio)
+            adjusted: Final = counted - own_audio + served_audio
+            return adjusted if chat_audio_priced else max(adjusted, _count_text_tokens(model=model, text=messages))
         if "prompt" in request_body:
             return _count_text_tokens(model=model, text=request_body.get("prompt"))
         if "input" in request_body:
             billable: Final[object] = billable_input_since_newest_compaction(request_body.get("input"))
-            billable_items: Final = as_object_list(billable)
-            if billable_items is not None:
-                projected, media = split_media_for_tpm(billable_items)
-                if media:
-                    media_models: Final = tuple(served_models) or (model,)
-                    media_tokens: Final = sum(
-                        estimate_media_block_tokens(block, media_models, model) for block in media
-                    )
-                    return _count_text_tokens(model=model, text=projected) + media_tokens
-            return _count_text_tokens(model=model, text=billable)
+            return _count_input_with_media(model, billable, served_models)
         if "query" in request_body or "documents" in request_body:
             query_tokens: Final = _count_text_tokens(model=model, text=request_body.get("query"))
             document_tokens: Final = _count_text_tokens(
@@ -343,6 +351,32 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
     except Exception:
         verbose_proxy_logger.debug("Unable to count input tokens for budget reservation", exc_info=True)
     return None
+
+
+def _chat_tool_tokens(
+    model: str,
+    messages: object,
+    tools: list[ChatCompletionToolParam] | None,
+    tool_choice: str | Mapping[str, object] | None,
+) -> int:
+    if not tools:
+        return 0
+    system: Final = any(str_keyed(entry).get("role") == "system" for entry in _as_list(messages))
+    framing: Final = ({"role": "system", "content": ""},) if system else ()
+    with_tools: Final = litellm.token_counter(model=model, messages=framing, tools=tools, tool_choice=tool_choice)
+    return with_tools - litellm.token_counter(model=model, messages=framing)
+
+
+def _count_input_with_media(model: str, items: object, served_models: Sequence[str]) -> int:
+    parts: Final = as_object_list(items)
+    if parts is None:
+        return _count_text_tokens(model=model, text=items)
+    projected, media = split_media_for_tpm(parts)
+    if not media:
+        return _count_text_tokens(model=model, text=items)
+    media_models: Final = tuple(served_models) or (model,)
+    media_tokens: Final = sum(estimate_media_block_tokens(block, media_models, model) for block in media)
+    return _count_text_tokens(model=model, text=projected) + media_tokens
 
 
 def _count_contents_tokens(request_body: Mapping[str, object], model: str, served_models: Sequence[str]) -> int | None:
@@ -392,6 +426,13 @@ def _sized_by_chat_counter(part: Mapping[str, object]) -> bool:
         url: Final = str_keyed(part.get("image_url")).get("url")
         return isinstance(url, str) and url.startswith("data:image/")
     return part.get("type") == "text" or _is_inline_pdf_file(part)
+
+
+def serialized_chat_tokens(models: Sequence[str], messages: object, pdf_files: int) -> int:
+    return max(
+        _count_text_tokens(model=model, text=messages) + openai_chat_pdf_file_tokens(model, pdf_files)
+        for model in models
+    )
 
 
 def _count_text_tokens(model: str, text: object) -> int:

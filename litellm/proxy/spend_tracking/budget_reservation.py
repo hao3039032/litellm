@@ -19,6 +19,7 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.tiered_pricing import select_tier_for_input
 from litellm.exceptions import BadRequestError
 from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
@@ -63,11 +64,13 @@ from litellm.proxy.spend_tracking.input_tokens import (
     count_input_tokens,
     count_input_tokens_for_model,
     gemini_body_has_inline_audio,
+    has_audio_input_rate,
     inline_pdf_file_count,
     models_counted_for,
     models_served_for,
     openai_chat_pdf_file_tokens,
     request_has_input_audio,
+    serialized_chat_tokens,
 )
 from litellm.proxy.spend_tracking.native_budgets import (
     new_reservation_id,
@@ -390,6 +393,11 @@ async def _estimate_hold(
         raw_body=raw_body,
         path_params=path_params,
     )
+    if "messages" in request_body and request_has_input_audio(request_body):
+        reservation_cost, input_cost = await asyncio.to_thread(
+            _bound, request_body, route, llm_router, input_token_counts, path_params, team_id
+        )
+        return _HoldEstimate(input_token_counts, reservation_cost, input_cost)
     return _HoldEstimate(
         input_token_counts=input_token_counts,
         reservation_cost=estimate_request_max_cost(
@@ -1382,12 +1390,31 @@ class _ModelShapes:
 _NO_SHAPES: Final = _ModelShapes(shapes=(), rows=(), serving=())
 
 
+def _text_priced_audio_shape(info: Mapping[str, object], counted: int) -> _CostShape | None:
+    tiers: Final = _tiered_pricing_table(info)
+    tier: Final = select_tier_for_input(tiers, counted) if tiers else None
+    prices: Final = tier if tier is not None else info
+    if prices.get("input_cost_per_audio_token") is not None or prices.get("input_cost_per_token") is None:
+        return None
+    flat: Final = _GroupRates(
+        {
+            "from": "group",
+            "input": _to_float(prices.get("input_cost_per_token")),
+            "output": _to_float(prices.get("output_cost_per_token")),
+            "max_input_tokens": _to_int(info.get("max_input_tokens")),
+            "max_output_tokens": _to_int(info.get("max_output_tokens")),
+        }
+    )
+    return _CostShape(flat=flat, tiers=None, deployments=())
+
+
 def _bound(
     request_body: dict[str, object],
     route: str,
     llm_router: Router | None,
     input_token_counts: Mapping[str, int | None] | None,
     path_params: Mapping[str, object] | None,
+    team_id: str | None = None,
 ) -> tuple[float | None, float | None]:
     """The budget hold and the input cost floor, priced by the Rust pricing core's ``bound``. Every cost shape of every
     requested model is held against and the highest wins."""
@@ -1397,16 +1424,39 @@ def _bound(
     body: Final = _WINDOW_OBJECT.validate_python(request_body)
     per_model: Final = tuple(_model_shapes(model, llm_router) for model in models)
     offsets: Final = tuple(accumulate((len(shapes.rows) for shapes in per_model), initial=0))
+    request: Final = _request_caps(body, route)
+
+    def counted_input(model: str, shapes: _ModelShapes) -> int | None:
+        if input_token_counts is not None and model in input_token_counts:
+            return input_token_counts[model]
+        if request["inline_audio"] and "messages" in request_body:
+            return _chat_audio_count(request_body, model, route, llm_router, team_id, shapes)
+        return count_input_tokens_for_model(request_body=request_body, model=model)
+
+    def candidates(model: str, shapes: _ModelShapes, offset: int) -> Iterable[_BoundModel]:
+        counted: Final = counted_input(model, shapes)
+        caps: Final = _output_caps(body, route, shapes.serving, llm_router)
+        yield _BoundModel(
+            counted_input=counted, **caps, shapes=tuple(_offset_shape(shape, offset) for shape in shapes.shapes)
+        )
+        if counted is None or not request["inline_audio"] or "messages" not in request_body:
+            return
+        if not any(map(has_audio_input_rate, shapes.rows)):
+            return
+        # Select the tier by duration before applying the serialized floor to text-only prices.
+        text_shapes: Final = tuple(
+            shape
+            for deployment in shapes.serving
+            if (shape := _text_priced_audio_shape(deployment.model_info, counted)) is not None
+        )
+        if text_shapes:
+            names: Final = models_counted_for(model, llm_router, team_id)
+            pdfs: Final = _chat_pdf_files(request_body, route)
+            floor: Final = serialized_chat_tokens(names, body.get("messages"), pdfs)
+            yield _BoundModel(counted_input=max(counted, floor), **caps, shapes=text_shapes)
+
     document: Final = _BoundDocument(
-        models=tuple(
-            _BoundModel(
-                counted_input=_model_input_tokens(request_body, model, input_token_counts),
-                **_output_caps(body, route, shapes.serving, llm_router),
-                shapes=tuple(_offset_shape(shape, offset) for shape in shapes.shapes),
-            )
-            for model, shapes, offset in zip(models, per_model, offsets)
-        ),
-        request=_request_caps(body, route),
+        models=tuple(chain.from_iterable(map(candidates, models, per_model, offsets))), request=request
     )
     return model_cost_inputs.bound(document, tuple(chain.from_iterable(shapes.rows for shapes in per_model)))
 
@@ -1669,12 +1719,21 @@ async def count_request_input_tokens(
     )
     if not models:
         return MappingProxyType({})
+    if "messages" in request_body and request_has_input_audio(request_body):
+        return MappingProxyType(
+            {
+                model: await asyncio.to_thread(
+                    _chat_audio_count, request_body, model, route, llm_router, team_id, _model_shapes(model, llm_router)
+                )
+                for model in models
+            }
+        )
     counted_models: Final = MappingProxyType(
         {model: models_counted_for(model, llm_router, team_id) for model in models}
     )
     served_models: Final = (
         tuple(dict.fromkeys(chain.from_iterable(models_served_for(model, llm_router, team_id) for model in models)))
-        if "contents" in request_body or request_has_input_audio(request_body)
+        if "contents" in request_body or ("input" in request_body and request_has_input_audio(request_body))
         else ()
     )
     counts: Final = await count_input_tokens(
@@ -1683,14 +1742,16 @@ async def count_request_input_tokens(
         models=tuple(dict.fromkeys(chain.from_iterable(counted_models.values()))),
         served_models=served_models,
     )
-    chat_pdf_files: Final = (
-        inline_pdf_file_count(request_body.get("messages"))
-        if CallTypes.acompletion in (get_call_types_for_route(route) or ())
-        else 0
-    )
+    chat_pdf_files: Final = _chat_pdf_files(request_body, route)
     return MappingProxyType(
         {model: _largest_count(counts, names, chat_pdf_files) for model, names in counted_models.items()}
     )
+
+
+def _chat_pdf_files(request_body: Mapping[str, object], route: str) -> int:
+    if CallTypes.acompletion not in (get_call_types_for_route(route) or ()):
+        return 0
+    return inline_pdf_file_count(request_body.get("messages"))
 
 
 def _largest_count(counts: Mapping[str, int], names: Sequence[str], chat_pdf_files: int) -> int | None:
@@ -1700,12 +1761,23 @@ def _largest_count(counts: Mapping[str, int], names: Sequence[str], chat_pdf_fil
     )
 
 
-def _model_input_tokens(
-    request_body: dict[str, object], model: str, input_token_counts: Mapping[str, int | None] | None
+def _chat_audio_count(
+    request_body: dict[str, object],
+    model: str,
+    route: str,
+    llm_router: Router | None,
+    team_id: str | None,
+    shapes: _ModelShapes,
 ) -> int | None:
-    if input_token_counts is not None and model in input_token_counts:
-        return input_token_counts[model]
-    return count_input_tokens_for_model(request_body=request_body, model=model)
+    names: Final = models_counted_for(model, llm_router, team_id)
+    served: Final = models_served_for(model, llm_router, team_id)
+    priced: Final = any(map(has_audio_input_rate, shapes.rows))
+    counts: Final = {
+        name: count
+        for name in names
+        if (count := count_input_tokens_for_model(request_body, name, served, chat_audio_priced=priced)) is not None
+    }
+    return _largest_count(counts, names, _chat_pdf_files(request_body, route))
 
 
 DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK: Final = BOUND_DEFAULT_MAX_OUTPUT_TOKENS

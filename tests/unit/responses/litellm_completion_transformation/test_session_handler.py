@@ -32,6 +32,7 @@ from litellm.responses.litellm_completion_transformation.session_handler import 
 )
 from litellm.responses.litellm_completion_transformation.tool_search import CLIENT_TOOL_SEARCH_FUNCTION_NAME
 from litellm.responses.litellm_completion_transformation.transformation import (
+    TOOL_CALLS_CACHE,
     ChatCompletionSession,
     LiteLLMCompletionResponsesConfig,
 )
@@ -2407,6 +2408,56 @@ async def test_a_stored_tool_reference_output_replays_in_the_shape_the_follow_up
 
     replayed: Final = _replayed_turns(ChatCompletionSession(messages=request["messages"], litellm_session_id=None))
     assert [content for role, content in replayed if role == "tool"] == [replayed_output]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", (False, True), ids=("cache-miss", "cache-hit"))
+@pytest.mark.parametrize("explicit_first", (False, True), ids=("explicit-last", "explicit-first"))
+async def test_third_turn_replays_parallel_tool_results_against_the_original_calls(
+    cached: bool, explicit_first: bool
+) -> None:
+    call_a, call_b = "call_replay_a", "call_replay_b"
+    calls: Final = [
+        {"type": "function_call", "call_id": key, "name": "lookup", "arguments": "{}"} for key in (call_a, call_b)
+    ]
+    first: Final = {
+        **_spend_log("resp_calls", "replay", "Check both", ""),
+        "response": {"object": "response", "output": calls},
+    }
+    order: Final = (call_a, call_b) if explicit_first else (call_b, call_a)
+    results: Final = [
+        {"type": "function_call_output", "call_id": key if key == call_a else None, "output": f"result {key}"}
+        for key in order
+    ]
+    second: Final = {
+        **_spend_log("resp_results", "replay", "", "Both checked"),
+        "proxy_server_request": {"input": results, "previous_response_id": "resp_calls"},
+    }
+    if cached:
+        TOOL_CALLS_CACHE.set_cache(
+            key=call_a, value={"type": "function", "id": call_a, "function": {"name": "lookup", "arguments": "{}"}}
+        )
+    try:
+        request: Final = await LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_results",
+            litellm_completion_request={**_ROUTE_THAT_FILLS, "messages": [{"role": "user", "content": "Continue"}]},
+            instructions=None,
+            stored_turns=_stored_turns(first, second),
+            request_input="Continue",
+        )
+    finally:
+        if cached:
+            TOOL_CALLS_CACHE.delete_cache(key=call_a)
+
+    messages: Final = cast(Sequence[object], request["messages"])  # cast-ok: session handler returns a message list
+    assert tuple(chain.from_iterable(map(_tool_call_ids, messages))) == (call_a, call_b)
+    assert [message_field(message, "tool_call_id") for message in messages[2:4]] == list(order)
+    assert [(role, _text_of(content)) for role, content in map(_role_and_content, messages[2:])] == [
+        ("tool", f"result {order[0]}"),
+        ("tool", f"result {order[1]}"),
+        ("assistant", "Both checked"),
+        ("user", "Continue"),
+    ]
 
 
 @pytest.mark.asyncio

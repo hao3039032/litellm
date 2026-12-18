@@ -822,6 +822,7 @@ class ResponsesSessionHandler:
             LiteLLMCompletionResponsesConfig,
             restored_empty_user_turn,
             without_blank_user_tail,
+            without_stored_call_wrappers,
         )
 
         response_input_param: str | ResponseInputParam | None = None
@@ -850,7 +851,7 @@ class ResponsesSessionHandler:
             tool_call_provider_fields,
         )
         if response_input_param is not None:
-            stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            converted: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
                 input=bridged_client_tool_search_input(response_input_param),
                 responses_api_request={},
                 replay_reasoning=True,
@@ -861,6 +862,7 @@ class ResponsesSessionHandler:
                 tool_names=tool_names,
                 keep_tool_references=keep_tool_references,
             )
+            stored_input: Final = tuple(without_stored_call_wrappers(converted, chat_completion_message_history))
             input_before_blank_tail: Final = without_blank_user_tail(stored_input)
             inference_continues_the_blank_tail: Final = empty_user_turn_text == "" and len(
                 input_before_blank_tail

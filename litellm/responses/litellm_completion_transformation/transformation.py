@@ -1124,7 +1124,7 @@ def _with_stored_compaction_as_summary(message: SessionMessage) -> tuple[Session
     return (summary_message, answer) if answer.content or answer.tool_calls else (summary_message,)
 
 
-def _without_stored_call_wrappers(
+def without_stored_call_wrappers(
     current: Sequence[_MessageT], history: Sequence[SessionMessage]
 ) -> Iterator[_MessageT]:
     answered: Final = tuple(takewhile(lambda message: _message_field(message, "role") == "tool", reversed(history)))
@@ -2216,7 +2216,7 @@ class LiteLLMCompletionResponsesConfig:
         new_messages: Final = (
             with_stored_calls_the_input_answers(_messages[instructions_end:], session_history)
             if input_replaces_history
-            else tuple(_without_stored_call_wrappers(_messages[instructions_end:], replayed_messages))
+            else tuple(without_stored_call_wrappers(_messages[instructions_end:], replayed_messages))
         )
         request_tools: Final = _OBJECT_LIST_ADAPTER.validate_python(request_fields.get("tools") or [])
         mark_rules: Final = _item_mark_rules(model, provider, request_tools, request_kwargs)

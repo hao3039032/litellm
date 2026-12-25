@@ -3,6 +3,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -18,6 +19,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.gemini.videos.transformation import GeminiVideoConfig
 from litellm.llms.vertex_ai.common_utils import get_vertex_model_id_from_url
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
+from litellm.proxy.antigravity import CodeAssistHost
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
     register_passthrough_batch,
     unified_batch_object_id,
@@ -64,6 +66,30 @@ def _last_usage_metadata(all_chunks: Sequence[str]) -> object | None:
         if usage_metadata is not None:
             return usage_metadata
     return None
+
+
+def is_code_assist_generation(url: str) -> bool:
+    parsed: Final = urlsplit(url)
+    return parsed.hostname in (CodeAssistHost.STANDARD.value, CodeAssistHost.DAILY.value) and parsed.path in (
+        "/v1internal:generateContent",
+        "/v1internal:streamGenerateContent",
+    )
+
+
+def _code_assist_model(request_body: Mapping[str, object]) -> str:
+    model: Final = request_body.get("model")
+    return model.removeprefix("models/") if isinstance(model, str) else "unknown"
+
+
+def _code_assist_chunk(chunk: str) -> str:
+    prefix, separator, payload = chunk.partition(":")
+    if prefix != "data" or not separator:
+        return chunk
+    try:
+        response: Final = _JSON_OBJECT.validate_json(payload).get("response")
+    except ValidationError:
+        return chunk
+    return f"data: {json.dumps(response)}" if isinstance(response, dict) else chunk
 
 
 class GeminiPassthroughLoggingHandler:
@@ -136,13 +162,25 @@ class GeminiPassthroughLoggingHandler:
                 "kwargs": kwargs,
             }
 
-        if "generateContent" in url_route:
-            model = GeminiPassthroughLoggingHandler.extract_model_from_url(url_route)
+        code_assist: Final = is_code_assist_generation(url_route)
+        if "generateContent" in url_route or code_assist:
+            model = (
+                _code_assist_model(request_body)
+                if code_assist
+                else GeminiPassthroughLoggingHandler.extract_model_from_url(url_route)
+            )
+            # This response copy is only for metering. The relay sends the original wire format.
+            wrapped: Final = response_body.get("response") if code_assist else None
+            logging_response: Final = (
+                httpx.Response(httpx_response.status_code, json=wrapped, request=httpx_response.request)
+                if isinstance(wrapped, dict)
+                else httpx_response
+            )
 
             # Use Gemini config for transformation
             instance_of_gemini_llm: Final = litellm.GoogleAIStudioGeminiConfig()
             litellm_model_response: Final[ModelResponse] = instance_of_gemini_llm.transform_pass_through_response(
-                model=model, raw_response=httpx_response, logging_obj=logging_obj
+                model=model, raw_response=logging_response, logging_obj=logging_obj
             )
             kwargs = GeminiPassthroughLoggingHandler._create_gemini_response_logging_payload_for_generate_content(
                 litellm_model_response=litellm_model_response,
@@ -152,6 +190,7 @@ class GeminiPassthroughLoggingHandler:
                 end_time=end_time,
                 logging_obj=logging_obj,
                 custom_llm_provider="gemini",
+                subscription=code_assist,
             )
 
             return {
@@ -277,14 +316,19 @@ class GeminiPassthroughLoggingHandler:
         - Logs in litellm callbacks
         """
         kwargs: dict[str, object] = {}
-        model = model or GeminiPassthroughLoggingHandler.extract_model_from_url(url_route)
+        code_assist: Final = is_code_assist_generation(url_route)
+        resolved_model: Final = (
+            _code_assist_model(request_body)
+            if code_assist
+            else model or GeminiPassthroughLoggingHandler.extract_model_from_url(url_route)
+        )
         custom_llm_provider: Final = _PROVIDER_ADAPTER.validate_python(
             litellm_logging_obj.model_call_details.get("custom_llm_provider") or "gemini"
         )
         complete_streaming_response: Final = GeminiPassthroughLoggingHandler._build_complete_streaming_response(
-            all_chunks=all_chunks,
+            all_chunks=tuple(map(_code_assist_chunk, all_chunks)) if code_assist else all_chunks,
             litellm_logging_obj=litellm_logging_obj,
-            model=model,
+            model=resolved_model,
             url_route=url_route,
         )
 
@@ -299,12 +343,13 @@ class GeminiPassthroughLoggingHandler:
 
         kwargs = GeminiPassthroughLoggingHandler._create_gemini_response_logging_payload_for_generate_content(
             litellm_model_response=complete_streaming_response,
-            model=model,
+            model=resolved_model,
             kwargs=kwargs,
             start_time=start_time,
             end_time=end_time,
             logging_obj=litellm_logging_obj,
             custom_llm_provider=custom_llm_provider,
+            subscription=code_assist,
         )
 
         return {
@@ -360,20 +405,28 @@ class GeminiPassthroughLoggingHandler:
         end_time: datetime,
         logging_obj: LiteLLMLoggingObj,
         custom_llm_provider: str,
+        subscription: bool = False,
     ) -> dict[str, object]:
         """
         Create the standard logging object for Gemini passthrough generateContent (streaming and non-streaming)
         """
 
-        response_cost: Final = litellm.completion_cost(
-            completion_response=litellm_model_response,
-            model=model,
-            custom_llm_provider=custom_llm_provider,
+        response_cost: Final = (
+            0.0
+            if subscription and not litellm.price_subscriptions_at_api_rates
+            else litellm.completion_cost(
+                completion_response=litellm_model_response,
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+            )
         )
 
         kwargs["response_cost"] = response_cost
         kwargs["model"] = model
         kwargs["custom_llm_provider"] = custom_llm_provider
+        if subscription:
+            set_hidden_param(litellm_model_response, "response_cost", response_cost)
+            logging_obj.model_call_details["response_cost"] = response_cost
 
         # pretty print standard logging object
         verbose_proxy_logger.debug("kwargs= %s", kwargs)

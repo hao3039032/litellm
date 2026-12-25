@@ -238,6 +238,33 @@ async def _run(prisma, users, caller=ADMIN, license=None, generate_key=_no_keys)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("default_ips", "expected"),
+    [(None, ["192.0.2.0/24"]), (["192.0.2.7"], ["192.0.2.7"]), ([], None), (["198.51.100.7"], None)],
+)
+async def test_bulk_new_user_keys_respect_org_admin_allowlist(
+    monkeypatch: pytest.MonkeyPatch, default_ips: list[str] | None, expected: list[str] | None
+) -> None:
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"allowed_ips": default_ips})
+    caller: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.ORG_ADMIN, allowed_ips=["192.0.2.0/24"])
+    writes: Final = []
+
+    async def generate_key(**kwargs: object) -> dict[str, object]:
+        writes.append(kwargs["allowed_ips"])
+        return {"token": "issued"}
+
+    result: Final = await _run(
+        _FakePrisma(),
+        [{"user_id": "new-user", "user_role": "internal_user", "auto_create_key": True}],
+        caller=caller,
+        generate_key=generate_key,
+    )
+    assert result.data[0].success is (expected is not None)
+    assert writes == ([] if expected is None else [expected])
+    assert result.data[0].key == (None if expected is None else "issued")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("user_id", [None, "", "  employee-42  ", " \t"])
 async def test_bulk_keeps_existing_user_id_generation_and_whitespace_behavior(user_id: str | None) -> None:
     prisma: Final = _FakePrisma()
@@ -647,7 +674,6 @@ def test_request_rejects_unknown_fields_at_both_levels():
     with pytest.raises(ValidationError, match="extra_forbidden"):
         BulkNewUserRequest(users=[{"user_email": "a@example.com"}], dry_run=True)
 
-
 @pytest.mark.asyncio
 async def test_only_proxy_admin_opts_a_created_key_out_of_default_guardrails() -> None:
     metadata: Final = {"opted_out_global_guardrails": ["pii"]}
@@ -677,3 +703,5 @@ async def test_bulk_create_keeps_accepting_the_disable_flag_from_an_org_admin() 
     response: Final = await _run(_FakePrisma(), [row], caller=ORG_ADMIN, generate_key=generate_key)
 
     assert [r.key for r in response.data] == ["test-u1-token"]
+
+

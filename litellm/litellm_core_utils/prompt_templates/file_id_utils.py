@@ -16,6 +16,12 @@ from litellm.litellm_core_utils.core_helpers import (
     json_contains,
     require_attributes,
 )
+from litellm.litellm_core_utils.file_id_codec import (
+    convert_b64_uid_to_unified_uid,
+    get_original_file_id,
+    is_base64_encoded_unified_file_id,
+    is_model_embedded_id,
+)
 from litellm.types.llms.openai import (
     TOOL_CALL_OUTPUT_ITEM_TYPES,
     AllMessageValues,
@@ -48,10 +54,6 @@ def get_format_from_file_id(file_id: str | None) -> str | None:
     unified_file_id = litellm_proxy:{};unified_id,{}
     If not a unified file id, returns 'file' as default format
     """
-    from litellm.proxy.openai_files_endpoints.common_utils import (
-        convert_b64_uid_to_unified_uid,
-    )
-
     if not file_id:
         return None
     try:
@@ -153,13 +155,6 @@ def responses_input_file_ids(input: object) -> Iterator[str]:
 
 
 def _responses_provider_file_id(file_id: str, model_id: object, mapping: object) -> object:
-    from litellm.proxy.openai_files_endpoints.common_utils import (
-        convert_b64_uid_to_unified_uid,
-        get_original_file_id,
-        is_base64_encoded_unified_file_id,
-        is_model_embedded_id,
-    )
-
     if mapping and model_id and json_contains(mapping, file_id):
         return _mapped_provider_file_id(mapping, file_id, model_id) or file_id
     if is_base64_encoded_unified_file_id(file_id):

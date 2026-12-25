@@ -8,7 +8,9 @@
 //! The runtime flags the admin UI saves in `LiteLLM_UISettings` are layered under the file whenever
 //! the gateway has a database, `store_model_in_db` or not, since the proxy syncs them at startup
 //! whenever it has one (`sync_ui_settings_to_general_settings`). The poller reads them again only
-//! while `store_model_in_db` is on, as the proxy does on each reload.
+//! while `store_model_in_db` is on, as the proxy does on each reload. The `coordination_redis`
+//! block the admin UI saves is layered in whenever the gateway has a database too, since the proxy
+//! boots its coordination Redis from it whenever it has one (`init_coordination_redis_from_db`).
 //!
 //! Every stored string is decrypted the way Python decrypts it before it is layered in: each
 //! top-level string of a model's `litellm_params` (`_resolve_db_litellm_param`), each credential
@@ -64,6 +66,8 @@ pub enum StoredConfig {
     /// It is off and the UI settings could not be read or layered in, so the Rust app runs the
     /// file alone and serves nothing. No stored model is ever loaded for it.
     UiSettingsUnread,
+    /// A transient database outage prevented the first policy read.
+    Unavailable,
 }
 
 /// Whether `objects` holds an `object` the proxy loads beside the stored config into something a
@@ -167,7 +171,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
     let file = document.clone().resolve(secrets()).await?;
     let resources = Resources::build(&file)?;
     let environment = resources.environment.clone();
-    let connected = crate::db::connect(&file, &resources.secrets).await?;
+    let connected = crate::db::connect(&file, &resources.secrets, None).await?;
     let Some((pools, database)) = connected.pools() else {
         let on = store_model_in_db(
             file.general_settings.store_model_in_db,
@@ -220,7 +224,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
 /// With it off nothing stored but the UI settings is ever layered in, and they are not read again.
 fn reads_again(stored: StoredConfig) -> bool {
     match stored {
-        StoredConfig::Loaded(_) | StoredConfig::Unread => true,
+        StoredConfig::Loaded(_) | StoredConfig::Unread | StoredConfig::Unavailable => true,
         StoredConfig::Unused | StoredConfig::UiSettingsUnread => false,
     }
 }
@@ -241,13 +245,13 @@ pub(crate) async fn load_stored_config(
     let switched_on = file.general_settings.store_model_in_db;
     let readable_key = key.as_ref().ok().and_then(Option::as_ref);
     let ui_settings = match rows.find_ui_settings().await {
-        Ok(column) => Some(column.map(|column| UiSettings::from_json(column.get()))),
+        Ok(column) => Ok(column.map(|column| UiSettings::from_json(column.get()))),
         Err(error) => {
             tracing::warn!(
                 error = %Report::new(&error),
                 "could not read the UI settings the proxy stores in its database"
             );
-            None
+            Err(error)
         }
     };
     let settings = match rows.find_settings().await {
@@ -257,18 +261,26 @@ pub(crate) async fn load_stored_config(
                 error = %Report::new(&error),
                 "could not read the settings the proxy stores in its database, so whether store_model_in_db is on is unknown and python answers every request"
             );
-            return (without_stored(file, true), None);
+            return (unread_database(file, true, &error), None);
         }
     };
     let on = store_model_in_db(switched_on, environment, &settings);
     let ui_settings = match (on, ui_settings) {
-        (_, Some(ui_settings)) => ui_settings,
-        (true, None) => return (without_stored(file, true), None),
-        (false, None) => return (ui_settings_unread(file), None),
+        (_, Ok(ui_settings)) => ui_settings,
+        (_, Err(error)) => return (unread_database(file, on, &error), None),
     };
     if !on {
+        let unsaved = ui_settings.is_none();
+        let always_read = SettingsRows {
+            ui_settings: ui_settings.unwrap_or_default(),
+            ..settings
+        }
+        .always_read();
+        if unsaved && always_read.general_settings.is_empty() {
+            return (without_stored(file, false), None);
+        }
         return (
-            with_ui_settings(document, file, ui_settings, secrets).await,
+            with_always_read(document, file, always_read, secrets).await,
             None,
         );
     }
@@ -293,7 +305,7 @@ pub(crate) async fn load_stored_config(
                 error = %Report::new(&error),
                 "could not read the models the proxy stores in its database, so python answers every request until a later read loads them"
             );
-            return (without_stored(file, true), None);
+            return (unread_database(file, true, &error), None);
         }
     };
     match build(document, &fetched, secrets).await {
@@ -315,18 +327,14 @@ pub(crate) async fn load_stored_config(
     }
 }
 
-/// `document` with only the UI settings layered in, for a proxy that reads no other stored
-/// config, or `file` when the UI never saved settings.
-async fn with_ui_settings(
+/// `document` with only `always_read` layered in, for a proxy that reads no other stored config.
+async fn with_always_read(
     document: Document,
     file: Config,
-    ui_settings: Option<UiSettings>,
+    always_read: SettingsRows,
     secrets: &Secrets,
 ) -> Loaded {
-    let Some(ui_settings) = ui_settings else {
-        return without_stored(file, false);
-    };
-    match ui_settings_only(document, ui_settings, secrets).await {
+    match always_read_only(document, always_read, secrets).await {
         Ok(config) => Loaded {
             config,
             stored: StoredConfig::Unused,
@@ -335,25 +343,36 @@ async fn with_ui_settings(
         Err(error) => {
             tracing::warn!(
                 error = %Report::new(&error),
-                "the config with the stored UI settings layered in does not load, so python answers every request"
+                "the config with the stored UI settings and coordination_redis layered in does not load, so python answers every request"
             );
             ui_settings_unread(file)
         }
     }
 }
 
-/// The config `document` describes with only `ui_settings` layered in, what a proxy with
-/// `store_model_in_db` off serves.
-pub(crate) async fn ui_settings_only(
+/// The config `document` describes with only `always_read`, [`SettingsRows::always_read`] of the
+/// stored settings, layered in, what a proxy with `store_model_in_db` off serves.
+pub(crate) async fn always_read_only(
     document: Document,
-    ui_settings: UiSettings,
+    always_read: SettingsRows,
     secrets: &Secrets,
 ) -> Result<Config, litellm_config_load::Error> {
-    let rows = SettingsRows {
-        ui_settings,
-        ..SettingsRows::default()
-    };
-    document.overlay(&rows).0.resolve(secrets()).await
+    document.overlay(&always_read).0.resolve(secrets()).await
+}
+
+fn unread_database(file: Config, on: bool, error: &litellm_db::Error) -> Loaded {
+    if file.general_settings.allow_requests_on_db_unavailable && error.is_unavailable() {
+        return Loaded {
+            config: file,
+            stored: StoredConfig::Unavailable,
+            source: None,
+        };
+    }
+    if on {
+        without_stored(file, true)
+    } else {
+        ui_settings_unread(file)
+    }
 }
 
 /// `file` alone, for a proxy that reads no stored config but whose UI settings could not be read
@@ -647,6 +666,53 @@ mod tests {
     const FILE: &str = "model_list:\n  - model_name: file\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n";
     const ON: &str = "general_settings:\n  store_model_in_db: true\n";
     const STORED: &str = r#"{"model": "anthropic/claude-haiku-5-5", "api_key": "stored-key"}"#;
+    const SAVED_REDIS: &str =
+        r#"{"coordination_redis": {"host": "saved"}, "completion_model": "stored-model"}"#;
+    const FILE_REDIS: &str = "general_settings:\n  coordination_redis:\n    host: file\n";
+
+    fn coordination_host(loaded: &Loaded) -> Option<&str> {
+        let redis = loaded.config.general_settings.coordination_redis.as_ref()?;
+        redis.fields().get("host")?.as_str()
+    }
+
+    #[rstest]
+    #[case::off_and_the_file_names_none(FILE, Some(SAVED_REDIS), Some("saved"))]
+    #[case::off_and_the_file_names_another(FILE_REDIS, Some(SAVED_REDIS), Some("saved"))]
+    #[case::on_and_the_file_names_another(
+        &format!("{FILE_REDIS}  store_model_in_db: true\n"),
+        Some(SAVED_REDIS),
+        Some("saved")
+    )]
+    #[case::off_and_the_saved_block_names_no_target(
+        FILE_REDIS,
+        Some(r#"{"coordination_redis": {"port": 6379}}"#),
+        Some("file")
+    )]
+    #[case::off_and_nothing_saved(FILE_REDIS, None, Some("file"))]
+    #[tokio::test]
+    async fn the_saved_coordination_redis_is_the_one_the_config_names(
+        #[case] yaml: &str,
+        #[case] general_settings: Option<&str>,
+        #[case] host: Option<&str>,
+    ) {
+        let loaded = layered_over(yaml, &rows_with(general_settings, true, true), &[]).await;
+
+        assert_eq!(coordination_host(&loaded), host);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn only_the_saved_coordination_redis_is_layered_in_with_store_model_in_db_off() {
+        let loaded = layered_over(FILE, &rows_with(Some(SAVED_REDIS), true, true), &[]).await;
+
+        assert_eq!(
+            (
+                served(&loaded),
+                loaded.config.general_settings.completion_model.is_some()
+            ),
+            ((StoredConfig::Unused, vec!["file"]), false)
+        );
+    }
 
     fn encrypted(salt_key: &str, plaintext: &str) -> String {
         AtRestKey::derive(

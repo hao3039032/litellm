@@ -1040,6 +1040,8 @@ _EXPECTED_CUSTOMER = {
         "blocked_tools": [],
         "search_tools": [],
         "mcp_tool_search_enabled": None,
+        "mcp_tool_search_ranking": None,
+        "mcp_tool_search_embedding_model": None,
         "skills": None,
         "apps": None,
     },
@@ -1560,6 +1562,32 @@ async def test_new_customer_writes_model_max_budget_as_one_json_string() -> None
     written: Final = prisma_client.db.litellm_budgettable.create.await_args.kwargs["data"]
     assert isinstance(written["model_max_budget"], str)
     assert json.loads(written["model_max_budget"])["openai/gpt-4o-mini"]["max_budget"] == 1.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit_field", ("model_tpm_limit", "model_rpm_limit"))
+async def test_new_customer_writes_per_model_limits_as_one_json_string(limit_field: str) -> None:
+    """Model names like gpt-4o-mini aren't GraphQL names, so a per-model limit map goes in as JSON text."""
+    import json
+
+    from litellm.proxy._types import NewCustomerRequest
+    from litellm.proxy.management_endpoints.customer_endpoints import new_end_user
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client") as prisma_client,
+        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
+    ):
+        prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=MagicMock(budget_id="b1"))
+        prisma_client.db.litellm_endusertable.create = AsyncMock(side_effect=RuntimeError("stop after the budget row"))
+        with pytest.raises(ProxyException, match="stop after the budget row"):
+            await new_end_user(
+                NewCustomerRequest.model_validate({"user_id": "c1", limit_field: {"gpt-4o-mini": 7}}),
+                UserAPIKeyAuth(user_id="admin"),
+            )
+
+    written: Final = prisma_client.db.litellm_budgettable.create.await_args.kwargs["data"]
+    assert isinstance(written[limit_field], str)
+    assert json.loads(written[limit_field]) == {"gpt-4o-mini": 7}
 
 
 @pytest.mark.asyncio

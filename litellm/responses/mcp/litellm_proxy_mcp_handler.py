@@ -18,6 +18,7 @@ from typing_extensions import Unpack
 from litellm._internal_context import nested_tool_call_failure
 from litellm._logging import verbose_logger
 from litellm.constants import MAXIMUM_TRACEBACK_LINES_TO_LOG, MCP_ALL_TOOLS_WILDCARD
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     NO_GATEWAY_TOOLS,
     GatewayTool,
@@ -255,7 +256,7 @@ async def _group_granted_servers(user_api_key_auth: "UserAPIKeyAuth") -> frozens
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
     try:
-        return frozenset(await MCPRequestHandler._get_key_access_group_mcp_server_extras(user_api_key_auth))
+        return frozenset(await MCPRequestHandler._get_key_access_group_mcp_server_extras(user_api_key_auth))  # pyright: ignore[reportPrivateUsage]  # the admission owner holds the key access-group lookup
     except Exception as e:  # noqa: BLE001  # treated as no servers, so the caller drops the groups
         verbose_logger.warning("Could not resolve the MCP servers the key's access groups grant: %s", e)
         return frozenset()
@@ -332,9 +333,9 @@ class LiteLLM_Proxy_MCP_Handler:
         user_api_key_auth: "UserAPIKeyAuth",
     ) -> "UserAPIKeyAuth":
         """Apply resolved toolset permissions to user_api_key_auth and return updated auth."""
-        from litellm.proxy._types import LiteLLM_ObjectPermissionTable, SpecialMCPServerNames
-
         try:
+            from litellm.proxy._types import SpecialMCPServerNames
+            from litellm.proxy.mcp_server.auth.auth_profile_grants import toolset_scope_permission
             from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
             from litellm.proxy.mcp_server.mcp_server_manager import (
                 global_mcp_server_manager,
@@ -387,11 +388,7 @@ class LiteLLM_Proxy_MCP_Handler:
                     }
                 )
             else:
-                updated_op = LiteLLM_ObjectPermissionTable(
-                    object_permission_id="toolset-scope",
-                    mcp_servers=scoped_servers,
-                    mcp_tool_permissions=scoped_tool_perms,
-                )
+                updated_op = await toolset_scope_permission(user_api_key_auth, scoped_servers, scoped_tool_perms)
             return user_api_key_auth.model_copy(
                 update={
                     "object_permission": updated_op,
@@ -1202,6 +1199,9 @@ class LiteLLM_Proxy_MCP_Handler:
                     litellm_logging_obj.model = f"MCP: {tool_name}"
                     litellm_logging_obj.call_type = CallTypes.call_mcp_tool.value
 
+                server_guardrails = list(
+                    global_mcp_server_manager.guardrails_for_tool_call(server_name, sanitized_tool_name)
+                )
                 result = await url_elicitation_as_error_result(
                     global_mcp_server_manager.call_tool(
                         server_name=server_name,
@@ -1223,6 +1223,9 @@ class LiteLLM_Proxy_MCP_Handler:
                     )
                 )
 
+                if litellm_logging_obj:
+                    litellm_logging_obj.model_call_details[MCP_SERVER_GUARDRAILS_KEY] = server_guardrails
+
                 if proxy_logging_obj:
                     result = await proxy_logging_obj.post_mcp_call_hook(
                         response=result,
@@ -1230,7 +1233,7 @@ class LiteLLM_Proxy_MCP_Handler:
                             **(
                                 litellm_logging_obj.model_call_details
                                 if litellm_logging_obj
-                                else {"mcp_tool_name": tool_name}
+                                else {"mcp_tool_name": tool_name, MCP_SERVER_GUARDRAILS_KEY: server_guardrails}
                             ),
                             "metadata": logging_metadata,
                         },

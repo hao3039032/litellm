@@ -758,7 +758,7 @@ def rewrite_request_model(
         request._body = exact_body  # pyright: ignore[reportPrivateUsage]  # rebind-ok: meteorjson cannot encode this body
 
 
-def safe_get_request_headers(request: Request | None) -> dict:
+def safe_get_request_headers(request: Request | None) -> dict[str, str]:
     """
     [Non-Blocking] Safely get the request headers.
     Caches the result on request.state to avoid re-creating dict(request.headers) per call.

@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import socket
 import threading
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -25,6 +26,13 @@ from litellm.litellm_core_utils.url_utils import (
     join_api_base,
     validate_url,
 )
+
+_SEND_HOST_ADDRESSES: Final = MappingProxyType(
+    {"a.test": "93.184.216.34", "b.test": "93.184.216.35", "lan.test": "10.0.0.5", "corp.test": "10.0.0.5"}
+)
+_A: Final = ("https://a.test/start", None, ())
+_USERINFO: Final = ":".join(("user", "pass"))
+_S: Final = "POST a.test a.test/start k"
 
 
 @pytest.mark.parametrize(
@@ -1027,26 +1035,20 @@ def test_origins_kept_by_redirect(url: str, expected: set[tuple[str, str, int]])
     assert url_utils.origins_kept_by_redirect(url) == expected
 
 
-def test_malformed_dns_answer_preserves_transport_and_credential_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+async def test_malformed_dns_answer_preserves_transport_and_credential_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "user_url_validation", True)
     monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (1, b""))])
     with pytest.raises(OutboundDNSResolutionError):
         validate_url("https://service.test")
     with pytest.raises(SSRFError) as refusal:
-        url_utils.validate_outbound_url("https://service.test")
+        await url_utils.async_validate_outbound_url("https://service.test")
     assert not isinstance(refusal.value, OutboundDNSResolutionError)
 
 
-_SEND_HOST_ADDRESSES: Final = MappingProxyType(
-    {"a.test": "93.184.216.34", "b.test": "93.184.216.35", "lan.test": "10.0.0.5", "corp.test": "10.0.0.5"}
-)
-
-
-_A: Final = ("https://a.test/start", None, ())
-
-
-_S: Final = "POST a.test a.test/start k"
+def _basic(userinfo: str) -> str:
+    return "Basic " + base64.b64encode(userinfo.encode()).decode()
 
 
 class _TrackedBody(httpx.AsyncByteStream):
@@ -1101,12 +1103,7 @@ def _to(status: int, location: str, at: str = "a.test/start") -> Mapping[str, tu
         (_to(308, "/final"), 200, [_S, "POST a.test a.test/final k"], _A),
         (_to(302, "https://a.test/final"), 200, [_S, "GET a.test a.test/final k"], _A),
         (_to(302, "https://b.test/final"), 200, [_S, "GET b.test b.test/final -"], _A),
-        (
-            _to(302, "https://" + ":".join(("user", "fake")) + "@a.test/final"),
-            200,
-            [_S, "GET a.test a.test/final k"],
-            _A,
-        ),
+        (_to(302, f"https://{_USERINFO}@a.test/final"), 200, [_S, "GET a.test a.test/final k"], _A),
         (_to(302, "https:///final"), 200, [_S, "GET a.test a.test/final k"], _A),
         (
             _to(302, "/final#section"),
@@ -1304,8 +1301,8 @@ async def test_async_safe_send_keeps_caller_headers_only_on_the_same_host(
             headers={
                 "Host": "langfuse.example",
                 "x-tenant": "t-1",
-                "proxy-authorization": "Basic c3R1Yjpz",
-                "authorization": "Basic YXV0aDpzdHVi",
+                "proxy-authorization": _basic("stub:s"),
+                "authorization": _basic("auth:stub"),
             },
             json={"q": 1},
         )
@@ -1337,4 +1334,3 @@ def test_validate_url_pins_an_ipv4_address_under_force_ipv4(
     )
 
     assert url_utils.validate_url("http://dual.example/x") == (pinned, "dual.example")
-

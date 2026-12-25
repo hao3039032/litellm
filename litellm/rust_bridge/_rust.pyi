@@ -327,6 +327,7 @@ class ModelCostMap:
         entries: Mapping[str, Mapping[str, object]],
         persist: bool,
         custom_llm_provider: str | None = None,
+        trust_index: bool = False,
     ) -> RustRegistered | RustTableSwapped: ...
     def reapply(self, rows: dict[str, dict[str, object]]) -> RustRegistered | RustTableSwapped: ...
     def registered_row(self, key: str) -> dict[str, object] | None: ...
@@ -505,6 +506,18 @@ class ActiveTeams:
     ) -> Future[list[ActiveMember]]: ...
     def touch_local(self, model: str, member: str, priority_class: str, window_seconds: int) -> list[ActiveMember]: ...
     def flush_local(self) -> None: ...
+
+@final
+class TransactionBuffer:
+    def __new__(cls, client: RedisClient | None) -> TransactionBuffer: ...
+    def push(self, queue: str, values: Sequence[str]) -> Future[int]: ...
+    def push_trimmed(self, queue: str, values: Sequence[str], max_len: int, ttl: int = 0) -> Future[int]: ...
+    def push_all(
+        self, entries: Sequence[tuple[str, Sequence[str]]], max_len: int = 0, ttl: int = 0
+    ) -> Future[list[int]]: ...
+    def lengths(self, queues: Sequence[str]) -> Future[list[int]]: ...
+    def pop(self, queue: str, count: int) -> Future[list[str]]: ...
+    def pop_all(self, takes: Sequence[tuple[str, int]]) -> Future[list[list[str]]]: ...
 
 @final
 class SensitiveRoutePins:
@@ -2044,6 +2057,7 @@ def jwt_unverified_claims(token: str) -> dict[str, object] | None: ...
 def jwt_presents_claims(token: str, claims: dict[str, object]) -> bool: ...
 def jwt_claims(claims: dict[str, object], litellm_jwtauth: LiteLLM_JWTAuth) -> RustMappedClaims: ...
 def jwt_is_allowed_domain(user_email: str, litellm_jwtauth: LiteLLM_JWTAuth) -> bool: ...
+def auth_database_unavailable_caller() -> tuple[str, str, str]: ...
 def auth_route_matches_wildcard(route: str, pattern: str) -> bool: ...
 def auth_managed_route(route: str) -> Literal["discovery", "realtime", "live", "model", "tool", "other"]: ...
 def auth_managed_agent_route_allowed(route: str, method: str | None = None) -> bool: ...
@@ -2399,6 +2413,7 @@ class RustUserRepository:
         email_verified: bool | None = None,
         links_any_user: bool,
         use_writer: bool = False,
+        read_only: bool = False,
     ) -> Future[str | None]: ...
     def email_belongs_to_another_user(self, user_email: str, user_id: str) -> Future[bool]: ...
     def backfill_email(self, user_id: str, user_email: str, *, links_any_user: bool) -> Future[str | None]: ...
@@ -2643,6 +2658,23 @@ class ModelCapacity:
         key: Mapping[str, object],
         model: str,
         facts: Mapping[str, object],
+        request: RequestRedis | None = None,
+    ) -> Future[dict[str, object]]: ...
+    def reserve_turn(
+        self,
+        connection: ModelCapacityState,
+        key: Mapping[str, object],
+        model: str,
+        turn: str,
+        history_tokens: int,
+        call_type: str | None,
+        facts: Mapping[str, object],
+        request: RequestRedis | None = None,
+    ) -> Future[dict[str, object]]: ...
+    def refund_turn(
+        self,
+        connection: ModelCapacityState,
+        turn: str,
         request: RequestRedis | None = None,
     ) -> Future[dict[str, object]]: ...
     def charge_turn(
@@ -2894,6 +2926,7 @@ __all__ = [
     "TokenCounter",
     "TokenRedactor",
     "Tokenizer",
+    "TransactionBuffer",
     "WindowCount",
     "acompletion",
     "aembedding",
@@ -2902,6 +2935,7 @@ __all__ = [
     "aresponses",
     "atranscription",
     "auth_allowed_routes_grant",
+    "auth_database_unavailable_caller",
     "auth_first_denied_route",
     "auth_jwt_team_routes_grant",
     "auth_managed_agent_route_allowed",
@@ -3123,6 +3157,9 @@ class _PreRouteStep(_Step):
     model: str
     fallback_depth: int
     retry: int
+    excluded_ids: list[str]
+    skipped_ids: list[str]
+    target_order: int | None
 
 # One deployment's per-minute usage counters: `model` is the model its usage is counted under,
 # `minute` is `HH-MM` in UTC.
@@ -3439,6 +3476,7 @@ class RouterCoreHandle:
         usage_model: str | None = None,
         tracks_usage: bool | None = None,
         callbacks: Mapping[str, bool] | None = None,
+        cached_tokens: float = 0.0,
     ) -> RouterCall[_SuccessReportSteps]: ...
     # Count a success against any id, driven like `report_failure`; `done` carries `counted`.
     def count_success(

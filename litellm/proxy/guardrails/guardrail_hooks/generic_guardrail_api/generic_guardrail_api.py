@@ -27,8 +27,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or
 from litellm.litellm_core_utils.url_utils import (
     BlockedAddressError,
     SSRFError,
-    _hop_headers,
-    _sni_hop_options,
+    sni_hop_options,
     validate_url,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import message_without_speech_metadata
@@ -44,6 +43,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import
     GenericGuardrailAPIRequest,
     GenericGuardrailAPIResponse,
     GuardrailToolParam,
+    structured_messages_from_response,
     tool_calls_to_write_back,
 )
 from litellm.types.utils import GenericGuardrailAPIInputs
@@ -100,6 +100,14 @@ _AFTER_CONNECT_FAILURES: Final = (
     httpx.WriteError,
     httpx.RemoteProtocolError,
 )
+
+
+def _hop_headers(headers: Mapping[str, str], host: str, *, close_connection: bool) -> Mapping[str, str]:
+    result: Final = httpx.Headers(headers)
+    result.setdefault("Host", host)
+    if close_connection:
+        result["Connection"] = "close"
+    return dict(result)
 
 
 def _after_connect_failure(error: Timeout | httpx.TransportError) -> httpx.TransportError | None:
@@ -248,9 +256,9 @@ def _is_contained_in(part: JsonValue, whole: JsonValue) -> bool:
     while pending:
         match pending.pop():
             case dict() as part_dict, dict() as whole_dict:
-                if not part_dict.keys() <= whole_dict.keys():
+                if any(value is not None and key not in whole_dict for key, value in part_dict.items()):
                     return False
-                pending.extend((value, whole_dict[key]) for key, value in part_dict.items())
+                pending.extend((value, whole_dict.get(key)) for key, value in part_dict.items())
             case list() as part_list, list() as whole_list:
                 if len(part_list) != len(whole_list):
                     return False
@@ -263,7 +271,12 @@ def _is_contained_in(part: JsonValue, whole: JsonValue) -> bool:
 
 
 def _is_shown_row(shown: AllMessageValues, returned: AllMessageValues) -> bool:
-    return returned == shown
+    try:
+        posted: Final[JsonValue] = _JSON.validate_python(shown)
+        echoed: Final[JsonValue] = _JSON.validate_python(returned)
+    except ValidationError:
+        return False
+    return _is_contained_in(echoed, posted) and _is_contained_in(posted, echoed)
 
 
 def _is_echo(original: AllMessageValues, returned: AllMessageValues) -> bool:
@@ -508,7 +521,7 @@ class GenericGuardrailAPI(CustomGuardrail):
         )
         try:
             url, host_header = await asyncio.wait_for(
-                asyncio.to_thread(validate_url, self.api_base), timeout=lookup_deadline
+                asyncio.to_thread(validate_url, self.api_base, pin_https=True), timeout=lookup_deadline
             )
         except BlockedAddressError:
             raise
@@ -518,7 +531,7 @@ class GenericGuardrailAPI(CustomGuardrail):
             # A name that does not resolve is an unreachable callback, as it was before the check
             raise httpx.ConnectError(str(e)) from e
         client: Final = handler.client
-        extensions, sni_rewritten = _sni_hop_options(client, self.api_base, url, None)
+        extensions, sni_rewritten = sni_hop_options(client, self.api_base, url, None)
         pinned_headers: Final = _hop_headers(headers, host_header, close_connection=sni_rewritten)
         if extensions is None:
             return await self.async_handler.post(
@@ -740,7 +753,7 @@ class GenericGuardrailAPI(CustomGuardrail):
                 images=images,
                 tools=tools,
                 structured_messages=structured_messages,
-                shown_messages=guardrail_request.structured_messages,
+                shown_messages=structured_messages_from_response(guardrail_request_body.get("structured_messages")),
                 sent_tool_calls=_SENT_TOOL_CALLS.validate_python(guardrail_request_body.get("tool_calls")),
                 guardrail_response=guardrail_response,
             )

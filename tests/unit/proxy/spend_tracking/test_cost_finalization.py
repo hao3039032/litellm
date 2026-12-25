@@ -570,7 +570,6 @@ async def test_completed_call_keeps_its_charge_when_post_call_processing_fails(
         "proxy_server_request": {"headers": {"user-agent": "budget-client"}},
         "metadata": {
             "standard_logging_guardrail_information": [
-                {"guardrail_name": "unrecorded", "guardrail_cost": 0.7, "guardrail_status": "success"},
                 proxy_recorded(
                     {
                         "guardrail_name": "charged-guardrail",

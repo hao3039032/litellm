@@ -116,12 +116,14 @@ from litellm.llms.anthropic.messages.safeguards import (
     native_route_classifies,
     with_safeguard_results,
 )
-from litellm.llms.anthropic.messages.utils import is_reasoning_auto_summary_enabled
+from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp, is_reasoning_auto_summary_enabled
 from litellm.llms.anthropic.wif import get_anthropic_wif_token
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.common_utils import (
+    bedrock_price_region,
+    bedrock_runtime_endpoint,
     ensure_bedrock_anthropic_messages_tool_names,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
     normalize_custom_field_on_tools,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
     normalize_tool_input_schema_types_for_bedrock_invoke,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
@@ -255,9 +257,18 @@ def _body_fields(request: Mapping[str, object]) -> Mapping[str, object]:
             dropped,
         )
     )
+    stamp: Final = current_messages_key_hash_stamp()
+    stamped_params: Final = (
+        {
+            **params,
+            "metadata": {**(as_str_mapping(params.get("metadata")) or {}), "user_id": stamp.key_hash},
+        }
+        if stamp is not None
+        else params
+    )
     if deployment_reasoning_effort_levels(request.get("model_info")) is None:
-        return params
-    return _with_deployment_effort(params, request)
+        return stamped_params
+    return _with_deployment_effort(stamped_params, request)
 
 
 def _messages_config(request: Mapping[str, object]) -> tuple[str, BaseAnthropicMessagesConfig | None]:
@@ -1698,6 +1709,8 @@ def _with_call_settings(
     mock: Final = _mock(request, logger, asynchronous=True)
     if mock is not None:
         return replace(configured, model=model, mock_response=mock)
+    if isinstance(logger, LiteLLMLoggingObj):
+        logger.set_price_region(_bedrock_price_region(request))
     return replace(
         configured,
         model=model,
@@ -1705,6 +1718,15 @@ def _with_call_settings(
         extra_headers=_affinity_extra_headers(request, model, explicit_provider),
         mcp_gateway=_takes_mcp_gateway(request),
         pricing=_pricing_identity(request, logger),
+    )
+
+
+def _bedrock_price_region(request: Mapping[str, object]) -> str | None:
+    if _resolved_provider(request) != "bedrock":
+        return None
+    api_base: Final = optional_str(request.get("api_base"))
+    return bedrock_price_region(
+        "invoke", _requested_model(request), api_base or bedrock_runtime_endpoint(request), request
     )
 
 
@@ -1723,7 +1745,8 @@ def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingI
     return PricingIdentity(
         deployment_id=priced_router_model_id(request),
         base_model=get_base_model_from_metadata(model_call_details={"litellm_params": request}),
-        region=resolve_mantle_region_for_cost(custom_llm_provider=provider, litellm_params=request, model=model),
+        region=resolve_mantle_region_for_cost(custom_llm_provider=provider, litellm_params=request, model=model)
+        or (logger.price_region if provider == "bedrock" else None),
         vertex_location=resolve_vertex_location_for_cost(
             custom_llm_provider=provider,
             litellm_params=request,

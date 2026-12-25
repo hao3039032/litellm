@@ -1098,6 +1098,7 @@ async def test_execute_tool_calls_sets_proxy_server_request_arguments(monkeypatc
         "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager.call_tool",
         mock_call_tool,
     )
+
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
@@ -1110,7 +1111,6 @@ async def test_execute_tool_calls_sets_proxy_server_request_arguments(monkeypatc
     monkeypatch.setattr(
         global_mcp_server_manager, "get_allowed_mcp_servers", AsyncMock(return_value=[held_server.server_id])
     )
-
 
     # Create test data
     tool_calls = [
@@ -1971,7 +1971,6 @@ async def test_stream_auto_execute_blocked_by_a_post_call_guardrail_bills_both_r
 async def test_stream_auto_execute_rejected_by_the_proxy_during_the_follow_up_bills_round_one_with_its_own_breakdown(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
-
     from fastapi import HTTPException
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
     from litellm.proxy.utils import ProxyLogging
@@ -2828,6 +2827,7 @@ def _served_by_a_recording_mcp_server(
             catalog=catalog,
             get_registry=MagicMock(return_value={}),
             call_tool=call_tool,
+            guardrails_for_tool_call=MagicMock(return_value=()),
             get_mcp_server_from_tool_name=MagicMock(return_value=None),
             get_mcp_server_by_name=MagicMock(side_effect=_demo_server_named),
             get_allowed_mcp_servers=AsyncMock(return_value=[_DEMO_MCP_SERVER.server_id]),

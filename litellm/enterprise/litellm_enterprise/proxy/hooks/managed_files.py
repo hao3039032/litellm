@@ -62,7 +62,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.litellm_core_utils.prompt_templates.factory import gemini_media_source
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
-    responses_file_id,
+    file_part_ids,
     responses_input_file_ids,
     responses_input_file_parts,
 )
@@ -263,11 +263,9 @@ def _gemini_responses_input_file_id(fields: Mapping[str, object], role: str) -> 
 
     if fields.get("type") == "input_audio":
         return None
-    if role == "user" and fields.get("type") == "input_file" and responses_file_id(fields) is not None:
-        return None  # The standard Responses file ID lookup already covers explicit IDs.
     try:
         part: Final = decode_responses_media(fields)
-    except ValidationError:
+    except (ValidationError, litellm.BadRequestError):
         return None
     return _chat_message_file_id(part, role)
 
@@ -2300,11 +2298,10 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             ):
                 continue
             for part in content:
-                direct_id: Final = responses_file_id(as_str_mapping(part) or {})
-                if direct_id is not None:
-                    yield direct_id
+                ids: Final = file_part_ids(as_str_mapping(part) or {})
+                yield from ids
                 gemini_id: Final = _chat_message_file_id(part, _FILE_ACCESS_PART_ROLES.get(role, role))
-                if gemini_id is not None and gemini_id != direct_id:
+                if gemini_id is not None and gemini_id not in ids:
                     yield gemini_id
 
     def get_file_ids_from_responses_input(self, input: Union[str, List[Dict[str, object]]]) -> List[str]:

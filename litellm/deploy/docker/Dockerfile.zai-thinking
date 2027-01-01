@@ -56,7 +56,17 @@ COPY litellm/responses/litellm_completion_transformation/transformation.py /app/
 COPY litellm/completion_extras/litellm_responses_transformation/transformation.py /app/.venv/lib/python3.13/site-packages/litellm/completion_extras/litellm_responses_transformation/transformation.py
 COPY litellm/enterprise/litellm_enterprise/proxy/hooks/managed_files.py /app/.venv/lib/python3.13/site-packages/litellm/enterprise/litellm_enterprise/proxy/hooks/managed_files.py
 
+COPY litellm/enterprise/litellm_enterprise/proxy/hooks/managed_files.py /app/.venv/lib/python3.13/site-packages/litellm_enterprise/proxy/hooks/managed_files.py
+
 USER 65532:65532
+
+RUN --network=none LITELLM_LOCAL_MODEL_COST_MAP=True /app/.venv/bin/python -B - <<'PY'
+from litellm.proxy.hooks import PROXY_HOOKS
+
+hook = PROXY_HOOKS["managed_files"](internal_usage_cache=None, prisma_client=None)
+output = {"type": "function_call_output", "call_id": "call_audio", "output": [{"type": "input_audio", "file_id": "audio"}]}
+assert hook.get_file_ids_from_responses_input([output]) == ["audio"]
+PY
 
 LABEL org.opencontainers.image.title="litellm (zai/glm thinking patch)"
 LABEL org.opencontainers.image.description="Fork of berriai/litellm v1.116.0 with custom ZAI, client header, image, and Responses API fixes"

@@ -465,6 +465,97 @@ def test_update_messages_xlitellm_decode_does_not_override_mapping():
     assert updated[0]["content"][0]["file"]["file_id"] == "provider-explicit-id"
 
 
+def test_file_mapping_for_a_different_deployment_preserves_each_api_fallback() -> None:
+    encoded: Final = _xlitellm_encoded("file-original", "gpt-6.3-astra")
+    mapping: Final = {encoded: {"other": "file-other"}}
+    items: Final = [{"role": "user", "content": [{"type": "input_file", "file_id": encoded}]}]
+    assert update_responses_input_with_model_file_ids(items, "current", mapping) == items
+    assert update_messages_with_model_file_ids(items, "current", mapping) == [
+        {"role": "user", "content": [{"type": "input_file", "file_id": "file-original"}]}
+    ]
+
+
+@pytest.mark.parametrize("kind", ["file", "input_file"])
+def test_file_ids_keep_their_locations_when_mapped_or_decoded(kind: str) -> None:
+    from copy import deepcopy
+
+    encoded: Final = _xlitellm_encoded("file-original", "gpt-6.3-astra")
+    nested: Final = {"file_id": "file-unified", "format": "audio/wav"}
+    flat: Final = {"type": kind, "file_id": encoded}
+    items: Final = [
+        {"role": "user", "content": [flat]},
+        {"type": "function_call_output", "call_id": "call_file", "output": [{**flat, "file": nested}]},
+    ]
+    original: Final = deepcopy(items)
+    mapping: Final = {"file-unified": {"deployment": "file-mapped"}}
+    mapped: Final = update_responses_input_with_model_file_ids(items, "deployment", mapping)
+    decoded: Final = {"type": kind, "file_id": "file-original"}
+    assert mapped == [
+        {"role": "user", "content": [decoded]},
+        {
+            "type": "function_call_output",
+            "call_id": "call_file",
+            "output": [{**decoded, "file": {"file_id": "file-mapped", "format": "audio/wav"}}],
+        },
+    ]
+    assert items == original
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+@pytest.mark.parametrize("kind", ["file", "input_file"])
+def test_chat_file_ids_decode_and_map_across_roles_and_locations(role: str, kind: str) -> None:
+    from copy import deepcopy
+
+    encoded: Final = _xlitellm_encoded("file-flat", "gpt-6.3-astra")
+    audio_encoded: Final = _xlitellm_encoded("file-audio", "gpt-6.3-astra")
+    messages: Final = [
+        {
+            "role": role,
+            "content": [
+                {"type": kind, "file_id": encoded, "file": {"file_id": UNIFIED_FILE_ID_B64}},
+                {"type": "input_audio", "file_id": audio_encoded},
+            ],
+        }
+    ]
+    original: Final = deepcopy(messages)
+
+    decoded: Final = update_messages_with_model_file_ids(messages, "deployment", {})
+    expected_format: Final = {"format": "application/pdf"} if role == "user" and kind == "file" else {}
+    assert decoded == [
+        {
+            "role": role,
+            "content": [
+                {
+                    "type": kind,
+                    "file_id": "file-flat",
+                    "file": {"file_id": "file-ECBPW7ML9g7XHdwGgUPZaM", **expected_format},
+                },
+                {"type": "input_audio", "file_id": "file-audio"},
+            ],
+        }
+    ]
+
+    mapped: Final = update_messages_with_model_file_ids(
+        messages,
+        "deployment",
+        {encoded: {"deployment": "file-mapped-flat"}, UNIFIED_FILE_ID_B64: {"deployment": "file-mapped-nested"}},
+    )
+    assert mapped == [
+        {
+            "role": role,
+            "content": [
+                {
+                    "type": kind,
+                    "file_id": "file-mapped-flat",
+                    "file": {"file_id": "file-mapped-nested", **expected_format},
+                },
+                {"type": "input_audio", "file_id": "file-audio"},
+            ],
+        }
+    ]
+    assert messages == original
+
+
 def test_update_responses_input_with_model_file_ids_remaps_input_audio_file_id():
     raw_id: Final = "file-AudioRemap123"
     encoded_id: Final = _xlitellm_encoded(raw_id, "gpt-6.3-astra")

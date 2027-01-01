@@ -6957,7 +6957,32 @@ async def test_responses_input_checks_managed_file_access(nested: bool) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("part_type", ["input_file", "input_video_reference", "input_image"])
+@pytest.mark.parametrize("kind", ["file", "input_file"])
+@pytest.mark.parametrize("surface", ["chat", "responses", "tool"])
+@pytest.mark.parametrize("private_field", ["flat", "nested"])
+async def test_each_file_reference_requires_access(kind: str, surface: str, private_field: str) -> None:
+    row: Final = _audio_owner_row()
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    part: Final = {
+        "type": kind,
+        "file_id": row.unified_file_id if private_field == "flat" else "file-public",
+        "file": {"file_id": row.unified_file_id if private_field == "nested" else "file-public"},
+    }
+    item: Final = (
+        {"type": "function_call_output", "call_id": "call_file", "output": [part]}
+        if surface == "tool"
+        else {"role": "user", "content": [part]}
+    )
+    body: Final = {"model": "audio-group", "messages" if surface == "chat" else "input": [item]}
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(
+            UserAPIKeyAuth(user_id="other-user"), DualCache(), body, "acompletion" if surface == "chat" else "aresponses"
+        )
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("part_type", ["input_file", "input_video_reference", "input_image", "file"])
 async def test_responses_content_part_with_another_users_managed_file_is_denied(part_type: str) -> None:
     unified_file_id: Final = (
         base64.urlsafe_b64encode(
@@ -6977,6 +7002,24 @@ async def test_responses_content_part_with_another_users_managed_file_is_denied(
     with pytest.raises(HTTPException) as denied:
         await managed_files.async_pre_call_hook(UserAPIKeyAuth(user_id="user-b"), DualCache(), request, "aresponses")
 
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["file_url", "file_data"])
+async def test_responses_empty_top_level_file_id_does_not_bypass_gemini_media_access(field: str) -> None:
+    managed_files, _ = _managed_files_with_fake_prisma(_gemini_batch_output_row())
+    owner: Final = UserAPIKeyAuth(user_id="owner", team_id="team-owner")
+    other: Final = UserAPIKeyAuth(user_id="other", team_id="team-other")
+    uri: Final = "https://generativelanguage.googleapis.com/v1/files/batch-out1"
+    part: Final = {"type": "input_file", "file_id": "", "file": {"file_id": "file-public"}, field: uri}
+    request: Final = {"model": "gemini/gemini-4-argon", "input": [{"role": "user", "content": [part]}]}
+
+    result: Final = await managed_files.async_pre_call_hook(owner, DualCache(), {**request}, "aresponses")
+
+    assert isinstance(result, dict) and result["input"] == request["input"]
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(other, DualCache(), {**request}, "aresponses")
     assert denied.value.status_code == 403
 
 

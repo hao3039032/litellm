@@ -71,42 +71,68 @@ def get_format_from_file_id(file_id: str | None) -> str | None:
         return None
 
 
-def _mapped_chat_file_part(
-    value: object, role: str, model_id: str | None, mapping: Mapping[str, Mapping[str, str]]
-) -> object:
+def _direct_file_id(fields: Mapping[str, object]) -> str | None:
+    file_id: Final = fields.get("file_id")
+    return file_id if isinstance(file_id, str) and file_id else None
+
+
+def _nested_file(part: Mapping[str, object]) -> Mapping[str, object] | None:
+    return as_str_mapping(part.get("file")) if part.get("type") in ("file", "input_file") else None
+
+
+def file_part_ids(part: Mapping[str, object]) -> tuple[str, ...]:
+    direct: Final = _direct_file_id(part)
+    nested: Final = _nested_file(part)
+    nested_id: Final = _direct_file_id(nested) if nested is not None else None
+    if nested_id is None or nested_id == direct:
+        return (direct,) if direct else ()
+    return (direct, nested_id) if direct else (nested_id,)
+
+
+def _mapped_file_part(value: object, resolve: Callable[[str], object], *, chat_user: bool = False) -> object:
     part: Final = as_str_mapping(value)
-    file_id: Final = responses_file_id(part) if part is not None else None
-    if part is None or file_id is None:
+    if part is None:
         return value
-    mapped: Final = mapping.get(file_id, {}).get(model_id) if model_id is not None else None
-    if role == "user" and part.get("type") == "file":
-        file: Final = as_str_mapping(part.get("file")) or {}
-        media_format: Final = file.get("format", get_format_from_file_id(file_id))
-        return {
-            **part,
-            "file": {
-                **file,
-                "file_id": mapped or _responses_provider_file_id(file_id, None, None),
-                **({"format": media_format} if media_format else {}),
-            },
-        }
-    return _with_provider_file_id(part, mapped) if mapped else value
+    direct: Final = _direct_file_id(part)
+    mapped: Final = resolve(direct) if direct else None
+    updated: Final = {**part, "file_id": mapped} if mapped and mapped != direct else part
+    nested: Final = _nested_file(part)
+    if nested is None or (file_id := _direct_file_id(nested)) is None:
+        return updated
+    provider_id: Final = resolve(file_id)
+    media_format: Final = (
+        nested.get("format", get_format_from_file_id(file_id)) if chat_user and part.get("type") == "file" else None
+    )
+    add_format: Final = bool(media_format) and "format" not in nested
+    changed_nested: Final = bool(provider_id) and provider_id != file_id
+    if not changed_nested and not add_format:
+        return updated
+    return {
+        **updated,
+        "file": {
+            **nested,
+            **({"file_id": provider_id} if changed_nested else {}),
+            **({"format": media_format} if add_format else {}),
+        },
+    }
 
 
 def _mapped_chat_message(
     message: AllMessageValues, model_id: str | None, mapping: Mapping[str, Mapping[str, str]]
 ) -> AllMessageValues:
     fields: Final = as_str_mapping(message)
-    if fields is None:
-        return message
-    role: Final = fields.get("role")
-    if not isinstance(role, str) or (role != "user" and not mapping):
+    if fields is None or not isinstance((role := fields.get("role")), str):
         return message
     content: Final = fields.get("content")
     parts: Final = tuple(iter_items(fields["content"])) if isinstance(content, tuple) else as_object_list(content)
     if parts is None:
         return message
-    mapped: Final = [_mapped_chat_file_part(part, role, model_id, mapping) for part in parts]
+
+    def resolve(file_id: str) -> object:
+        mapped: Final = mapping.get(file_id, {}).get(model_id) if model_id is not None else None
+        return mapped or _responses_provider_file_id(file_id, None, None)
+
+    mapped: Final = [_mapped_file_part(part, resolve, chat_user=role == "user") for part in parts]
     if all(before is after for before, after in zip(parts, mapped, strict=True)):
         return message
     return cast(AllMessageValues, {**fields, "content": mapped})  # cast-ok: only file references change
@@ -121,11 +147,7 @@ def update_messages_with_model_file_ids(
 
 
 def responses_file_id(part: Mapping[str, object]) -> str | None:
-    fields: Final = as_str_mapping(part.get("file")) if part.get("type") == "file" else part
-    if fields is None:
-        return None
-    file_id: Final = fields.get("file_id")
-    return file_id if isinstance(file_id, str) and file_id else None
+    return next(iter(file_part_ids(part)), None)
 
 
 def _responses_file_container_keys(item: Mapping[str, object]) -> tuple[str, ...]:
@@ -150,8 +172,7 @@ def responses_input_file_parts(input: object) -> Iterator[tuple[str, Mapping[str
 
 def responses_input_file_ids(input: object) -> Iterator[str]:
     for _, part in responses_input_file_parts(input):
-        if (file_id := responses_file_id(part)) is not None:
-            yield file_id
+        yield from file_part_ids(part)
 
 
 def _responses_provider_file_id(file_id: str, model_id: object, mapping: object) -> object:
@@ -161,20 +182,6 @@ def _responses_provider_file_id(file_id: str, model_id: object, mapping: object)
         unified: Final = convert_b64_uid_to_unified_uid(file_id)
         return unified.split("llm_output_file_id,")[1].split(";")[0] if "llm_output_file_id," in unified else file_id
     return get_original_file_id(file_id) if is_model_embedded_id(file_id) else file_id
-
-
-def _mapped_responses_file_part(value: object, model_id: object, mapping: object) -> object:
-    part: Final = as_str_mapping(value)
-    file_id: Final = responses_file_id(part) if part is not None else None
-    if part is None or file_id is None:
-        return value
-    return _with_provider_file_id(part, _responses_provider_file_id(file_id, model_id, mapping))
-
-
-def _with_provider_file_id(part: Mapping[str, object], provider_id: object) -> Mapping[str, object]:
-    if part.get("type") == "file":
-        return {**part, "file": {**(as_str_mapping(part.get("file")) or {}), "file_id": provider_id}}
-    return {**part, "file_id": provider_id}
 
 
 def _mapped_responses_file_container(value: object, transform: Callable[[object], object]) -> object:
@@ -208,8 +215,8 @@ def update_responses_input_with_model_file_ids(
     model_id: object = None,
     model_file_id_mapping: object = None,
 ) -> object:
-    transform: Final = partial(_mapped_responses_file_part, model_id=model_id, mapping=model_file_id_mapping)
-    return map_responses_file_parts(input, transform)
+    resolve: Final = partial(_responses_provider_file_id, model_id=model_id, mapping=model_file_id_mapping)
+    return map_responses_file_parts(input, partial(_mapped_file_part, resolve=resolve))
 
 
 def _decode_vector_store_ids_in_tools(

@@ -1,5 +1,6 @@
 import base64
 import json
+from copy import deepcopy
 from importlib import import_module
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -14,7 +15,12 @@ from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils, held_by_a_provider
-from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIOptionalRequestParams, ResponsesAPIResponse
+from litellm.types.llms.openai import (
+    InputTokensDetails,
+    ResponseAPIUsage,
+    ResponsesAPIOptionalRequestParams,
+    ResponsesAPIResponse,
+)
 from litellm.types.utils import ModelInfo, Usage
 
 
@@ -309,12 +315,20 @@ class TestResponsesAPIRequestUtils:
 
 
 class _CountedEstimate:
-    def __init__(self) -> None:
+    def __init__(self, audio_tokens: int | None = None) -> None:
         self.calls = 0
+        self.audio_tokens = audio_tokens
 
     def __call__(self) -> ResponseAPIUsage:
         self.calls += 1
-        return ResponseAPIUsage(input_tokens=5, output_tokens=7, total_tokens=12)
+        return ResponseAPIUsage(
+            input_tokens=5,
+            output_tokens=7,
+            total_tokens=12,
+            input_tokens_details=None
+            if self.audio_tokens is None
+            else InputTokensDetails(audio_tokens=self.audio_tokens),
+        )
 
 
 class TestResponseAPILoggingUtils:
@@ -565,6 +579,122 @@ class TestResponseAPILoggingUtils:
 
         assert result is not None
         assert (result.input_tokens, result.output_tokens, result.total_tokens) == filled
+
+    @pytest.mark.parametrize(
+        ("usage", "filled", "audio_tokens", "estimate_calls"),
+        [
+            ({"input_tokens": None, "output_tokens": 30, "total_tokens": None}, (5, 30, 35), 4, 1),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": None}, (5, 7, 12), 4, 1),
+            ({"input_tokens": 12, "output_tokens": None, "total_tokens": None}, (12, 7, 19), None, 1),
+            ({"input_tokens": None, "output_tokens": 6, "total_tokens": 30}, (24, 6, 30), None, 0),
+            ({"input_tokens": None, "output_tokens": None, "total_tokens": 30}, (12, 18, 30), None, 1),
+            (
+                {
+                    "input_tokens": None,
+                    "output_tokens": 30,
+                    "total_tokens": None,
+                    "input_tokens_details": {"audio_tokens": 0},
+                },
+                (5, 30, 35),
+                0,
+                1,
+            ),
+        ],
+        ids=[
+            "estimated_input_with_reported_output",
+            "every_count_estimated",
+            "reported_input",
+            "derived_input",
+            "proportional_input",
+            "provider_audio_zero",
+        ],
+    )
+    def test_usage_with_missing_counts_filled_only_takes_estimated_input_audio_when_input_is_estimated(
+        self,
+        usage: dict[str, object],
+        filled: tuple[int, int, int],
+        audio_tokens: int | None,
+        estimate_calls: int,
+    ) -> None:
+        original: Final = deepcopy(usage)
+        estimate: Final = _CountedEstimate(audio_tokens=4)
+
+        result: Final = ResponseAPILoggingUtils.usage_with_missing_counts_filled(usage, estimate)
+
+        assert result is not None
+        assert (result.input_tokens, result.output_tokens, result.total_tokens) == filled
+        details_audio: Final = None if result.input_tokens_details is None else result.input_tokens_details.audio_tokens
+        assert details_audio == audio_tokens
+        assert estimate.calls == estimate_calls
+        assert usage == original
+
+    def test_usage_with_missing_counts_filled_keeps_provider_details_beside_estimated_input_audio(self) -> None:
+        usage: Final = {
+            "input_tokens": None,
+            "output_tokens": 30,
+            "total_tokens": None,
+            "input_tokens_details": {"cached_tokens": 8, "cached_tokens_details": {"audio_tokens": 3}},
+        }
+        original: Final = deepcopy(usage)
+
+        result: Final = ResponseAPILoggingUtils.usage_with_missing_counts_filled(
+            usage, _CountedEstimate(audio_tokens=4)
+        )
+
+        assert result is not None
+        assert result.input_tokens_details is not None
+        assert result.input_tokens_details.audio_tokens == 4
+        assert result.input_tokens_details.cached_tokens == 8
+        assert result.input_tokens_details.cached_tokens_details is not None
+        assert result.input_tokens_details.cached_tokens_details.audio_tokens == 3
+        assert usage == original
+
+    @pytest.mark.parametrize(
+        ("details", "expected_audio"),
+        [
+            (None, 4),
+            ("malformed", 4),
+            ({"audio_tokens": "invalid", "cached_tokens": 1}, 4),
+            ({"text_tokens": 5}, 0),
+            ({"text_tokens": 3}, 2),
+            ({"audio_tokens": 1}, 1),
+        ],
+    )
+    def test_usage_with_missing_counts_filled_prices_estimated_input_audio(
+        self, monkeypatch: pytest.MonkeyPatch, details: object, expected_audio: int
+    ) -> None:
+        usage: Final = {"input_tokens": None, "output_tokens": 30, "input_tokens_details": details}
+        filled: Final = ResponseAPILoggingUtils.usage_with_missing_counts_filled(
+            usage, _CountedEstimate(audio_tokens=4)
+        )
+
+        assert filled is not None
+        model: Final = "openai/audio-fill-cost-test"
+        rates: Final = {
+            "input_cost_per_token": 1e-6,
+            "input_cost_per_audio_token": 1e-3,
+            "output_cost_per_token": 2e-6,
+        }
+        monkeypatch.setitem(litellm.model_cost, model, {"litellm_provider": "openai", "mode": "chat", **rates})
+        chat_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(filled)
+        input_cost, output_cost = litellm.cost_per_token(model=model, usage_object=chat_usage)
+
+        assert input_cost == pytest.approx(
+            (5 - expected_audio) * rates["input_cost_per_token"] + expected_audio * rates["input_cost_per_audio_token"]
+        )
+        assert output_cost == pytest.approx(30 * rates["output_cost_per_token"])
+
+    def test_estimated_audio_only_fills_input_not_allocated_to_other_modalities(self) -> None:
+        details: Final = InputTokensDetails(image_tokens=2, video_tokens=1, cached_tokens=1)
+        result: Final = ResponseAPILoggingUtils.usage_with_missing_counts_filled(
+            {"input_tokens": None, "output_tokens": 30, "input_tokens_details": details},
+            _CountedEstimate(audio_tokens=4),
+        )
+        assert result is not None
+        assert result.input_tokens_details == InputTokensDetails(
+            image_tokens=2, video_tokens=1, cached_tokens=1, audio_tokens=2
+        )
+        assert details.audio_tokens is None
 
     @pytest.mark.parametrize(
         "usage",

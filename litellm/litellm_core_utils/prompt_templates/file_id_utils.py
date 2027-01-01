@@ -150,6 +150,26 @@ def responses_file_id(part: Mapping[str, object]) -> str | None:
     return next(iter(file_part_ids(part)), None)
 
 
+_RESPONSES_TOOL_OUTPUT_MEDIA_PART_TYPES: Final = frozenset(
+    {
+        "file",
+        "input_file",
+        "input_audio",
+        "input_image",
+        "image_url",
+        "image",
+        "computer_screenshot",
+        "input_video_reference",
+        "video_url",
+    }
+)
+
+
+def _is_responses_tool_output_media_part(part: Mapping[str, object]) -> bool:
+    kind: Final = part.get("type")
+    return isinstance(kind, str) and kind in _RESPONSES_TOOL_OUTPUT_MEDIA_PART_TYPES
+
+
 def _responses_file_container_keys(item: Mapping[str, object]) -> tuple[str, ...]:
     kind: Final = item.get("type")
     return ("content", "output") if isinstance(kind, str) and kind in TOOL_CALL_OUTPUT_ITEM_TYPES else ("content",)
@@ -167,7 +187,8 @@ def responses_input_file_parts(input: object) -> Iterator[tuple[str, Mapping[str
         yield "user", item
         for key in _responses_file_container_keys(item):
             for part in _responses_file_parts_in(item.get(key)):
-                yield ("tool" if key == "output" else "user"), part
+                if key != "output" or _is_responses_tool_output_media_part(part):
+                    yield ("tool" if key == "output" else "user"), part
 
 
 def responses_input_file_ids(input: object) -> Iterator[str]:
@@ -184,9 +205,22 @@ def _responses_provider_file_id(file_id: str, model_id: object, mapping: object)
     return get_original_file_id(file_id) if is_model_embedded_id(file_id) else file_id
 
 
-def _mapped_responses_file_container(value: object, transform: Callable[[object], object]) -> object:
+def _mapped_responses_file_container(
+    value: object, transform: Callable[[object], object], *, tool_output: bool = False
+) -> object:
     parts: Final = as_object_list(value)
-    return transform(value) if parts is None else list(map(transform, parts))
+    if parts is None:
+        return _mapped_responses_file_part(value, transform, tool_output=tool_output)
+    return [_mapped_responses_file_part(part, transform, tool_output=tool_output) for part in parts]
+
+
+def _mapped_responses_file_part(
+    value: object, transform: Callable[[object], object], *, tool_output: bool = False
+) -> object:
+    part: Final = as_str_mapping(value)
+    if tool_output and (part is None or not _is_responses_tool_output_media_part(part)):
+        return value
+    return transform(value)
 
 
 def _mapped_responses_file_item(value: object, transform: Callable[[object], object]) -> object:
@@ -196,7 +230,7 @@ def _mapped_responses_file_item(value: object, transform: Callable[[object], obj
     return {
         **item,
         **{
-            key: _mapped_responses_file_container(item[key], transform)
+            key: _mapped_responses_file_container(item[key], transform, tool_output=key == "output")
             for key in _responses_file_container_keys(item)
             if key in item
         },

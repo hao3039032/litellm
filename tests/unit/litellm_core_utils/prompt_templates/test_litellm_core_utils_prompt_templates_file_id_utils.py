@@ -1,3 +1,4 @@
+import json
 import os
 from collections.abc import Mapping
 from typing import Final
@@ -601,3 +602,81 @@ def test_responses_audio_tool_files_are_mapped_without_rewriting_opaque_fields(k
     assert mapped[0]["output"] == ([expected_audio] if listed else expected_audio)
     assert mapped[1] == original[1]
     assert items == original
+
+
+@pytest.mark.parametrize(
+    "kind", ["function_call_output", "custom_tool_call_output", "computer_call_output", "tool_result"]
+)
+@pytest.mark.parametrize("listed", [False, True])
+def test_responses_tool_output_plain_json_keeps_its_file_id_field(kind: str, listed: bool) -> None:
+    from copy import deepcopy
+
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import responses_input_file_ids
+    from litellm.responses.litellm_completion_transformation.transformation import tool_output_to_chat_content
+
+    encoded: Final = _xlitellm_encoded("file-original", "gpt-6.3-astra")
+    plain: Final = {"status": "ready", "file_id": encoded}
+    output: Final = [plain, {"status": "ready", "file_id": encoded}] if listed else plain
+    items: Final = [{"type": kind, "call_id": "call_json", "output": output}]
+    original: Final = deepcopy(items)
+
+    assert tuple(responses_input_file_ids(items)) == ()
+    mapped: Final = update_responses_input_with_model_file_ids(
+        items, "deployment", {encoded: {"deployment": "file-mapped"}}
+    )
+
+    assert mapped == items
+    assert items == original
+    assert json.loads(tool_output_to_chat_content(mapped[0]["output"])) == output
+
+
+@pytest.mark.parametrize(
+    "kind", ["function_call_output", "custom_tool_call_output", "computer_call_output", "tool_result"]
+)
+@pytest.mark.parametrize(
+    "media_part",
+    [
+        {"type": "file", "file_id": "unified-media"},
+        {"type": "input_file", "file_id": "unified-media"},
+        {"type": "input_image", "file_id": "unified-media"},
+        {"type": "input_video_reference", "file_id": "unified-media"},
+        {"type": "input_audio", "file_id": "unified-media"},
+        {"type": "computer_screenshot", "file_id": "unified-media"},
+        {"type": "input_file", "file": {"file_id": "unified-media"}},
+    ],
+    ids=["file", "input-file", "image", "video", "audio", "screenshot", "nested-file"],
+)
+def test_responses_tool_output_maps_real_media_only(kind: str, media_part: Mapping[str, object]) -> None:
+    from copy import deepcopy
+
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import responses_input_file_ids
+
+    encoded: Final = _xlitellm_encoded("file-original", "gpt-6.3-astra")
+    plain: Final = {"status": "ready", "file_id": encoded}
+    items: Final = [{"type": kind, "call_id": "call_media", "output": [plain, media_part]}]
+    original: Final = deepcopy(items)
+    expected_media: Final = (
+        {"type": "input_file", "file": {"file_id": "provider-media"}}
+        if "file" in media_part
+        else {**media_part, "file_id": "provider-media"}
+    )
+
+    assert tuple(responses_input_file_ids(items)) == ("unified-media",)
+    mapped: Final = update_responses_input_with_model_file_ids(
+        items, "deployment", {"unified-media": {"deployment": "provider-media"}}
+    )
+
+    assert mapped[0]["output"] == [plain, expected_media]
+    assert items == original
+
+
+def test_responses_user_content_keeps_mapping_file_id_on_an_unknown_part_type() -> None:
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import responses_input_file_ids
+
+    encoded: Final = _xlitellm_encoded("file-original", "gpt-6.3-astra")
+    items: Final = [{"role": "user", "content": [{"type": "input_custom_reference", "file_id": encoded}]}]
+
+    assert tuple(responses_input_file_ids(items)) == (encoded,)
+    assert update_responses_input_with_model_file_ids(
+        items, "deployment", {encoded: {"deployment": "file-mapped"}}
+    ) == [{"role": "user", "content": [{"type": "input_custom_reference", "file_id": "file-mapped"}]}]

@@ -186,6 +186,12 @@ class _KnownCounts:
     reasoning_tokens: int
 
 
+@dataclass(frozen=True, slots=True)
+class _FilledCounts:
+    counts: Mapping[str, int]
+    estimated_input_audio_tokens: int | None = None
+
+
 def _known_counts(usage: Mapping[str, object]) -> _KnownCounts:
     reported_input: Final = _token_count(usage.get("input_tokens"))
     reported_output: Final = _token_count(usage.get("output_tokens"))
@@ -206,20 +212,44 @@ def _counts(input_tokens: int, output_tokens: int, total: int | None) -> Mapping
     }
 
 
-def _filled_counts(known: _KnownCounts, estimate: Callable[[], ResponseAPIUsage]) -> Mapping[str, int]:
+def _filled_counts(known: _KnownCounts, estimate: Callable[[], ResponseAPIUsage]) -> _FilledCounts:
     match known:
         case _KnownCounts(input_tokens=int() as input_tokens, output_tokens=int() as output_tokens):
-            return _counts(input_tokens, output_tokens, known.total_tokens)
+            return _FilledCounts(_counts(input_tokens, output_tokens, known.total_tokens))
         case _KnownCounts(input_tokens=None, output_tokens=None, total_tokens=int() as total):
             input_share: Final = _input_share_of_total(estimate(), total)
-            return _counts(input_share, total - input_share, total)
+            return _FilledCounts(_counts(input_share, total - input_share, total))
         case _KnownCounts(input_tokens=input_tokens, output_tokens=output_tokens, reasoning_tokens=reasoning_tokens):
             estimated: Final = estimate()
-            return _counts(
-                estimated.input_tokens if input_tokens is None else input_tokens,
-                _estimated_output(estimated, reasoning_tokens) if output_tokens is None else output_tokens,
-                known.total_tokens,
+            return _FilledCounts(
+                _counts(
+                    estimated.input_tokens if input_tokens is None else input_tokens,
+                    _estimated_output(estimated, reasoning_tokens) if output_tokens is None else output_tokens,
+                    known.total_tokens,
+                ),
+                _estimated_input_audio_tokens(estimated) if input_tokens is None else None,
             )
+
+
+def _estimated_input_audio_tokens(estimated: ResponseAPIUsage) -> int | None:
+    details: Final = estimated.input_tokens_details
+    audio_tokens: Final = None if details is None else details.audio_tokens
+    return audio_tokens if audio_tokens is not None and audio_tokens > 0 else None
+
+
+def _with_estimated_input_audio(usage: ResponseAPIUsage, estimated_audio: int | None) -> ResponseAPIUsage:
+    if estimated_audio is None:
+        return usage
+    details: Final = usage.input_tokens_details or InputTokensDetails()
+    if details.audio_tokens is not None:
+        return usage
+    allocated: Final = sum(
+        max(0, count or 0) for count in (details.text_tokens, details.image_tokens, details.video_tokens)
+    )
+    audio_tokens: Final = min(estimated_audio, usage.input_tokens - allocated)
+    if audio_tokens <= 0:
+        return usage
+    return usage.model_copy(update={"input_tokens_details": details.model_copy(update={"audio_tokens": audio_tokens})})
 
 
 def _input_share_of_total(estimated: ResponseAPIUsage, total: int) -> int:
@@ -1692,8 +1722,9 @@ class ResponseAPILoggingUtils:
         fields: Final = as_str_mapping(usage)
         if fields is None or not ResponseAPILoggingUtils.is_response_api_usage(fields):
             return None
-        counts: Final = _filled_counts(_known_counts(fields), estimate)
-        return _usage_keeping_valid_fields({**fields, **_token_details(fields), **counts})
+        filled: Final = _filled_counts(_known_counts(fields), estimate)
+        validated: Final = _usage_keeping_valid_fields({**fields, **_token_details(fields), **filled.counts})
+        return _with_estimated_input_audio(validated, filled.estimated_input_audio_tokens)
 
     @staticmethod
     def usage_counts_need_estimate(usage: object) -> bool:

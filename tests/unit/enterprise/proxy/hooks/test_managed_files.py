@@ -6956,6 +6956,63 @@ async def test_responses_input_checks_managed_file_access(nested: bool) -> None:
     assert denied.value.status_code == 403
 
 
+_GEMINI_RESPONSES_URI: Final = "https://generativelanguage.googleapis.com/v1beta/files/batch-out1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "input_item",
+    [
+        {"role": "user", "content": [{"type": "input_file", "file_id": _GEMINI_RESPONSES_URI}]},
+        {"role": "user", "content": [{"type": "input_file", "file": {"file_id": _GEMINI_RESPONSES_URI}}]},
+        {
+            "type": "function_call_output",
+            "call_id": "call_gemini_uri",
+            "output": {"type": "input_file", "file_id": _GEMINI_RESPONSES_URI},
+        },
+        {
+            "role": "user",
+            "content": [{"type": "input_image", "file_id": "file-public", "image_url": _GEMINI_RESPONSES_URI}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_file",
+                    "file_id": "",
+                    "file": {"file_id": "file-public"},
+                    "file_url": _GEMINI_RESPONSES_URI,
+                }
+            ],
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "call_file_data",
+            "output": {"type": "input_file", "file_id": "file-public", "file_data": _GEMINI_RESPONSES_URI},
+        },
+    ],
+    ids=["flat-file-id", "nested-file-id", "tool-output-file-id", "image-url", "file-url", "tool-file-data"],
+)
+async def test_responses_gemini_uri_is_checked_once_per_distinct_url(input_item: Mapping[str, object]) -> None:
+    request: Final = {"model": "gemini/gemini-4-argon", "input": [input_item]}
+    owner: Final = UserAPIKeyAuth(user_id="owner", team_id="team-owner")
+    stranger: Final = UserAPIKeyAuth(user_id="other", team_id="team-other")
+    baseline_files, baseline_table = _managed_files_with_fake_prisma(_gemini_batch_output_row())
+    await baseline_files.check_file_ids_access([_GEMINI_RESPONSES_URI], owner, include_gemini_files_api_uris=True)
+    expected_queries: Final = len(baseline_table.find_many_calls)
+    managed_owner, owner_table = _managed_files_with_fake_prisma(_gemini_batch_output_row())
+
+    await managed_owner.async_pre_call_hook(owner, DualCache(), {**request}, "aresponses")
+
+    assert len(owner_table.find_many_calls) == expected_queries
+    managed_stranger, stranger_table = _managed_files_with_fake_prisma(_gemini_batch_output_row())
+    with pytest.raises(HTTPException) as denied:
+        await managed_stranger.async_pre_call_hook(stranger, DualCache(), {**request}, "aresponses")
+
+    assert denied.value.status_code == 403
+    assert len(stranger_table.find_many_calls) == expected_queries
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["file", "input_file"])
 @pytest.mark.parametrize("surface", ["chat", "responses", "tool"])

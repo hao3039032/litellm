@@ -272,7 +272,7 @@ def _gemini_responses_input_file_id(fields: Mapping[str, object], role: str) -> 
 
 def _gemini_file_ids_from_responses_input(input_data: object) -> Iterator[str]:
     for role, part in responses_input_file_parts(input_data):
-        if (file_id := _gemini_responses_input_file_id(part, role)) is not None:
+        if (file_id := _gemini_responses_input_file_id(part, role)) is not None and file_id not in file_part_ids(part):
             yield file_id
 
 

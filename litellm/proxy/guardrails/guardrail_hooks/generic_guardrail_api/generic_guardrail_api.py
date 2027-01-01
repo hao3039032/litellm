@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or
 from litellm.litellm_core_utils.url_utils import (
     BlockedAddressError,
     SSRFError,
+    hop_headers_for_request,
     sni_hop_options,
     validate_url,
 )
@@ -100,14 +101,6 @@ _AFTER_CONNECT_FAILURES: Final = (
     httpx.WriteError,
     httpx.RemoteProtocolError,
 )
-
-
-def _hop_headers(headers: Mapping[str, str], host: str, *, close_connection: bool) -> Mapping[str, str]:
-    result: Final = httpx.Headers(headers)
-    result.setdefault("Host", host)
-    if close_connection:
-        result["Connection"] = "close"
-    return dict(result)
 
 
 def _after_connect_failure(error: Timeout | httpx.TransportError) -> httpx.TransportError | None:
@@ -521,7 +514,7 @@ class GenericGuardrailAPI(CustomGuardrail):
         )
         try:
             url, host_header = await asyncio.wait_for(
-                asyncio.to_thread(validate_url, self.api_base, pin_https=True), timeout=lookup_deadline
+                asyncio.to_thread(validate_url, self.api_base), timeout=lookup_deadline
             )
         except BlockedAddressError:
             raise
@@ -532,7 +525,7 @@ class GenericGuardrailAPI(CustomGuardrail):
             raise httpx.ConnectError(str(e)) from e
         client: Final = handler.client
         extensions, sni_rewritten = sni_hop_options(client, self.api_base, url, None)
-        pinned_headers: Final = _hop_headers(headers, host_header, close_connection=sni_rewritten)
+        pinned_headers: Final = hop_headers_for_request(headers, host_header, close_connection=sni_rewritten)
         if extensions is None:
             return await self.async_handler.post(
                 url=url, json=body, headers=pinned_headers, timeout=self.timeout, follow_redirects=False

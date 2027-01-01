@@ -62,6 +62,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "enable_public_model_hub",
     "enforce_fallback_model_access",
     "fail_closed_rate_limit_enforcement",
+    "fail_startup_on_invalid_guardrail",
     "failed_login_block_seconds",
     "failed_login_window_seconds",
     "forward_client_headers_to_llm_api",
@@ -144,6 +145,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "scheduled_job_stagger",
     "search_tool_deny_by_default",
     "self_serve_budget_policy",
+    "skill_hub_refresh_tokens",
     "skill_scanner",
     "spend_capture_rate_check",
     "spend_logs_metadata_fields",
@@ -151,8 +153,6 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "store_model_in_db",
     "store_prompts_in_spend_logs",
     "supported_db_objects",
-    "team_guardrails_apply_to_all_teams",
-    "team_guardrails_resolve_os_environ",
     "transcribe_media_buckets",
     "trusted_proxy_ranges",
     "ui_access_mode",
@@ -187,6 +187,8 @@ pub(super) const UI_SETTINGS: &[&str] = &[
     "forward_client_headers_to_llm_api",
     "forward_llm_provider_auth_headers",
     "team_admin_editable_team_fields",
+    "team_guardrails_apply_to_all_teams",
+    "team_guardrails_resolve_os_environ",
 ];
 
 /// The `litellm_settings` keys a stored row changes: `LITELLM_SETTINGS_SAFE_DB_OVERRIDES` in

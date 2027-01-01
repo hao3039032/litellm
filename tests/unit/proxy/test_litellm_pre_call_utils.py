@@ -6,8 +6,9 @@ import json
 import logging
 import os
 import time
+from collections.abc import Awaitable
 import uuid
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -1617,6 +1618,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "_guardrail_pipelines": [{"name": "spoofed"}],
         "_pipeline_managed_guardrails": ["evaded"],
         "_failover_excluded_ids": ["pinned-deployment"],
+        "litellm_previous_response_ids": ["forged-turn"],
         "safe_user_metadata": "kept",
     }
     data = {
@@ -1680,6 +1682,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "_guardrail_pipelines",
         "_pipeline_managed_guardrails",
         "_failover_excluded_ids",
+        "litellm_previous_response_ids",
     }
     assert "litellm_metadata" not in updated
     for stripped_key in stripped_keys:
@@ -3699,6 +3702,33 @@ def test_team_callback_settings_with_null_or_missing_fields_keep_their_callbacks
     assert (result.success_callback, result.failure_callback) == (success_callback, failure_callback)
 
 
+@pytest.mark.parametrize("field", ["langfuse_public_key", "langfuse_secret_key", "newrelic_api_key"])
+def test_add_team_callback_rejects_null_callback_var_at_its_field(field: str) -> None:
+    with pytest.raises(PydanticValidationError) as exc_info:
+        AddTeamCallback.model_validate({"callback_name": "langfuse_otel", "callback_vars": {field: None}})
+
+    assert [error["loc"] for error in exc_info.value.errors()] == [("callback_vars", field)]
+
+
+@pytest.mark.parametrize("source", ["metadata", "team_metadata"])
+def test_stored_logging_entry_with_null_callback_var_keeps_its_callback(source: str) -> None:
+    callbacks: Final = [
+        {
+            "callback_name": "langsmith",
+            "callback_type": "success",
+            "callback_vars": {"langsmith_base_url": "https://langsmith.example.com", "langsmith_project": None},
+        },
+    ]
+    auth: Final = UserAPIKeyAuth.model_validate({"api_key": "test-key", source: {"logging": callbacks}})
+
+    result: Final = get_dynamic_logging_metadata(user_api_key_dict=auth, proxy_config=MagicMock())
+
+    assert result is not None
+    assert result.success_callback == ["langsmith"]
+    assert result.callback_vars is not None
+    assert result.callback_vars["langsmith_base_url"] == "https://langsmith.example.com"
+
+
 def test_add_team_callback_rejects_env_reference():
     with pytest.raises(PydanticValidationError) as exc_info:
         AddTeamCallback(
@@ -5692,6 +5722,20 @@ def test_add_internal_user_from_user_mapping_sets_user_id_when_header_present():
 
     assert result is user_api_key_dict
     assert user_api_key_dict.user_id == "internal-user-123"
+
+
+@pytest.mark.parametrize("subject", [None, "authenticated-user"])
+def test_attribution_preserves_the_authenticated_memory_subject(subject: str | None) -> None:
+    from litellm.proxy.memory.scoped import has_identity
+
+    auth = UserAPIKeyAuth(user_id=subject)
+    settings = {"user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]}
+    for name in ("first", "second"):
+        LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(settings, auth, {"x-attribution": name})
+    caller = LiteLLMProxyRequestSetup.auth_for_request_metadata(auth)
+    assert caller.user_id == "second"
+    assert caller.authenticated_user_id == subject
+    assert has_identity(caller) == bool(subject)
 
 
 def test_add_internal_user_from_user_mapping_no_header_or_mapping_returns_unchanged():
@@ -8291,6 +8335,7 @@ def test_forwarded_traceparent_shows_in_the_logged_request_body(
         ("GitHubCopilotChat/0.74.0", None, {"drop_params": True}, True),
         ("relay/1.0 (forwarding GitHubCopilotChat/0.74.0)", None, {}, None),
         ("opencode/latest/2.4.4/cli", None, {}, True),
+        ("opencode/latest/2.4.4/cli", None, {"best_effort": False}, None),
         ("opencode/1.19.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4", None, {}, True),
         ("opencode/latest/2.4.4/cli", False, {}, False),
         ("opencode/latest/2.4.4/cli", None, {"drop_params": False}, None),
@@ -14949,6 +14994,10 @@ def test_inherited_tags_never_include_a_reserved_tag_stored_on_a_key_team_or_pro
     )
 
     assert inherited == ("key-tag", "LITELLM_REGION_EU", "project-tag")
+
+
+_SERVICE_KEY_TEXT: Final = json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"})
+_GDCH_KEY_TEXT: Final = json.dumps({"type": "gdch_service_account", "project": "p", "private_key": "k"})
 
 
 def _service_key_router() -> litellm.Router:

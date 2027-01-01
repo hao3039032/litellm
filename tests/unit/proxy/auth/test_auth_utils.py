@@ -58,75 +58,6 @@ from litellm.router import Router
 from litellm.types.utils import oauth_token_exchange_litellm_params, server_owned_wif_litellm_params
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
 
-_SAP_KEY: Final = {
-    "url": "http://auth.invalid",
-    "clientid": "c",
-    "clientsecret": "s",
-    "serviceurls": {"AI_API_URL": "http://api.invalid"},
-}
-_SAP_KEY_TEXT: Final = json.dumps(_SAP_KEY)
-_GDC_KEY_TEXT: Final = json.dumps({"type": "gdch_service_account", "project": "p", "private_key": "k"})
-_OTHER_GOOGLE_KEY_TEXT: Final = json.dumps({"type": "service_account", "project": "p", "private_key": "k"})
-_CUSTOM_KEY_TEXT: Final = json.dumps({"project": "p", "region": "r"})
-_DOCUMENT_REFUSAL: Final = "api_key is not allowed in request body.*allow_client_side_credentials: true"
-_DOCUMENTS: Final = {
-    "sap-text": _SAP_KEY_TEXT,
-    "sap-dict": _SAP_KEY,
-    "sap-wrapped": json.dumps({"credentials": _SAP_KEY}),
-    "sap-double-encoded": json.dumps(_SAP_KEY_TEXT),
-    "sap-resource-group-only": json.dumps({"resource_group": "rg-other"}),
-    "gdc-text": _GDC_KEY_TEXT,
-    "google-service-account": _OTHER_GOOGLE_KEY_TEXT,
-    "custom": _CUSTOM_KEY_TEXT,
-    "empty-object": {},
-    "whitespace": '  {"project": "p"}  ',
-    "custom-double-encoded": json.dumps(_CUSTOM_KEY_TEXT),
-    "binary": _CUSTOM_KEY_TEXT.encode(),
-}
-_OPERATOR_KEY: Final = "operator-key"
-_DOCUMENT_DEPLOYMENTS: Final = (
-    {"model_name": "sap-grp", "litellm_params": {"model": "sap/gpt-4o", "api_key": _OPERATOR_KEY}},
-    {"model_name": "gdc-grp", "litellm_params": {"model": "gdc/model-a", "api_key": _OPERATOR_KEY}},
-    {"model_name": "openai-grp", "litellm_params": {"model": "openai/gpt-4o", "api_key": _OPERATOR_KEY}},
-    {
-        "model_name": "sap-opt-in",
-        "litellm_params": {"model": "sap/gpt-4o", "api_key": "k", "configurable_clientside_auth_params": ["api_key"]},
-    },
-    {
-        "model_name": "gdc-opt-in",
-        "litellm_params": {"model": "gdc/model-a", "api_key": "k", "configurable_clientside_auth_params": ["api_key"]},
-    },
-    {
-        "model_name": "openai-opt-in",
-        "litellm_params": {
-            "model": "openai/gpt-4o",
-            "api_key": "k",
-            "configurable_clientside_auth_params": ["api_key"],
-        },
-    },
-    {
-        "model_name": "openai-base-only",
-        "litellm_params": {
-            "model": "openai/gpt-4o",
-            "api_key": "k",
-            "configurable_clientside_auth_params": [{"api_base": ".*"}],
-        },
-    },
-)
-_NO_FALLBACKS: Final = "no-fallbacks"
-_OPT_IN_FALLS_BACK_TO_SAP: Final = "opt-in-falls-back-to-sap"
-_OPT_IN_FALLS_BACK_TO_OPTED_IN: Final = "opt-in-falls-back-to-opted-in"
-_OPT_IN_CONTEXT_WINDOW_FALLS_BACK_TO_SAP: Final = "opt-in-context-window-falls-back-to-sap"
-_OPT_IN_CONTENT_POLICY_FALLS_BACK_TO_SAP: Final = "opt-in-content-policy-falls-back-to-sap"
-_ROUTER_FALLBACKS: Final[dict[str, dict[str, object]]] = {
-    _OPT_IN_FALLS_BACK_TO_SAP: {"fallbacks": [{"openai-opt-in": ["sap-grp"]}]},
-    _OPT_IN_FALLS_BACK_TO_OPTED_IN: {"fallbacks": [{"openai-opt-in": ["sap-opt-in", "gdc-opt-in"]}]},
-    _OPT_IN_CONTEXT_WINDOW_FALLS_BACK_TO_SAP: {"context_window_fallbacks": [{"openai-opt-in": ["sap-grp"]}]},
-    _OPT_IN_CONTENT_POLICY_FALLS_BACK_TO_SAP: {"content_policy_fallbacks": [{"openai-opt-in": ["sap-grp"]}]},
-}
-_PROXY_WIDE_OPT_IN: Final = {"allow_client_side_credentials": True}
-_OTHER_MODEL_FALLBACK: Final = [{"model": "openai-grp", "custom_llm_provider": "openai"}]
-
 
 @pytest.mark.parametrize(
     "allowlist,peer,forwarded,use_xff,permitted",
@@ -6281,6 +6212,25 @@ class TestIsRequestBodySafeBlocksVertexTargetOverrides:
         with pytest.raises(ValueError, match=r"vertex_location|api_base"):
             is_request_body_safe(request_body, {}, router, model, route="/v1/chat/completions")
 
+    def test_claude_on_google_cloud_needs_the_vertex_opt_in(self) -> None:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "claude-gcp",
+                    "litellm_params": {"model": "anthropic_google_cloud/claude-haiku-5-5", "workspace_id": "wrkspc_1"},
+                }
+            ]
+        )
+
+        with pytest.raises(ValueError, match="vertex_project"):
+            is_request_body_safe(
+                {"model": "claude-gcp", "vertex_project": "other-project"},
+                {},
+                router,
+                "claude-gcp",
+                route="/v1/chat/completions",
+            )
+
     def test_many_fallback_entries_on_one_wildcard_are_checked_in_linear_time(self) -> None:
         router: Final = Router(
             model_list=[{"model_name": "*", "litellm_params": {"model": "openai/*", "api_key": "k"}}]
@@ -6603,6 +6553,16 @@ def test_get_model_from_request_vertex_ai_passthrough(request_data, route, expec
 
     model = get_model_from_request(request_data, route)
     assert model == expected_model
+
+
+def test_request_cannot_select_subscription_billing() -> None:
+    with pytest.raises(ValueError, match="anthropic_auth_type"):
+        is_request_body_safe(
+            request_body={"model": "anthropic/claude-sonnet-5-5", "anthropic_auth_type": "claude_subscription"},
+            general_settings={},
+            llm_router=None,
+            model="anthropic/claude-sonnet-5-5",
+        )
 
 
 @pytest.mark.parametrize(
@@ -7372,6 +7332,406 @@ def test_only_proxy_admins_enable_budget_throttle_on_a_key(
     assert rejection.value.detail == {"error": "Only proxy admins can enable throttle_on_budget_exceeded on a key."}
 
 
+def _url_model_request(
+    *,
+    endpoint: object,
+    path_params: dict[str, object] | None = None,
+    query_params: dict[str, str] | None = None,
+    param_convertors: dict[str, object] | None = None,
+    scope_extra: dict[str, object] | None = None,
+) -> Request:
+    from types import SimpleNamespace
+    from urllib.parse import urlencode
+
+    route: Final = SimpleNamespace(param_convertors=param_convertors or {})
+    scope: Final[dict[str, object]] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/",
+        "headers": [],
+        "query_string": urlencode(query_params or {}).encode(),
+        "path_params": path_params or {},
+        "endpoint": endpoint,
+        "route": route,
+        **(scope_extra or {}),
+    }
+    return Request(scope)
+
+
+@pytest.mark.parametrize(
+    ("endpoint_path", "param", "in_path", "route", "expected"),
+    [
+        (
+            "litellm.proxy.proxy_server:chat_completion",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/chat/completions",
+            ["allowed-model", "forbidden-model"],
+        ),
+        ("litellm.proxy.proxy_server:chat_completion", "model", False, "/chat/completions", ["allowed-model", "forbidden-model"]),
+        (
+            "litellm.proxy.proxy_server:completion",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/completions",
+            ["allowed-model", "forbidden-model"],
+        ),
+        (
+            "litellm.proxy.proxy_server:embeddings",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/embeddings",
+            ["allowed-model", "forbidden-model"],
+        ),
+        (
+            "litellm.proxy.proxy_server:async_queue_request",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/chat/completions",
+            ["allowed-model", "forbidden-model"],
+        ),
+        (
+            "litellm.proxy.image_endpoints.endpoints:image_generation",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/images/generations",
+            "forbidden-model",
+        ),
+        (
+            "litellm.proxy.image_endpoints.endpoints:image_edit_api",
+            "model",
+            True,
+            "/openai/deployments/forbidden-model/images/edits",
+            "forbidden-model",
+        ),
+        (
+            "litellm.proxy.google_endpoints.endpoints:google_generate_content",
+            "model_name",
+            True,
+            "/models/forbidden-model:generateContent",
+            "forbidden-model",
+        ),
+        (
+            "litellm.proxy.google_endpoints.endpoints:google_stream_generate_content",
+            "model_name",
+            True,
+            "/models/forbidden-model:streamGenerateContent",
+            "forbidden-model",
+        ),
+        (
+            "litellm.proxy.google_endpoints.endpoints:google_count_tokens",
+            "model_name",
+            True,
+            "/models/forbidden-model:countTokens",
+            "forbidden-model",
+        ),
+    ],
+)
+def test_get_model_from_request_includes_dispatched_url_model(
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint_path: str,
+    param: str,
+    in_path: bool,
+    route: str,
+    expected: str | list[str],
+) -> None:
+    import importlib
+
+    module_name, attr_name = endpoint_path.split(":")
+    endpoint: Final[object] = getattr(importlib.import_module(module_name), attr_name)
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    request: Final = _url_model_request(
+        endpoint=endpoint,
+        path_params={param: "forbidden-model"} if in_path else {},
+        query_params={} if in_path else {param: "forbidden-model"},
+        param_convertors={param: object()} if in_path else {},
+    )
+    models: Final = get_model_from_request(
+        request_data={"model": "allowed-model"},
+        route=route,
+        request=request,
+    )
+    assert models == expected
+
+
+def test_check_url_model_against_key_models_false_restores_prior_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils.http_parsing_utils import dispatched_url_model
+    from litellm.proxy.proxy_server import chat_completion
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", False)
+    request: Final = _url_model_request(
+        endpoint=chat_completion,
+        path_params={"model": "forbidden-model"},
+        param_convertors={"model": object()},
+    )
+    assert dispatched_url_model(request, "allowed-model") is None
+    models: Final = get_model_from_request(
+        request_data={"model": "allowed-model"},
+        route="/openai/deployments/forbidden-model/chat/completions",
+        request=request,
+    )
+    assert models == "allowed-model"
+
+
+def test_dispatched_url_model_uses_resolved_group_alias_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.constants import URL_MODEL_ALIAS_TARGET_SCOPE_KEY
+    from litellm.proxy.common_utils.http_parsing_utils import dispatched_url_model
+    from litellm.proxy.proxy_server import chat_completion
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    request: Final = _url_model_request(
+        endpoint=chat_completion,
+        path_params={"model": "alias-model"},
+        param_convertors={"model": object()},
+        scope_extra={URL_MODEL_ALIAS_TARGET_SCOPE_KEY: ("alias-model", "real-target-model")},
+    )
+    dispatched: Final = dispatched_url_model(request, "allowed-model")
+    assert dispatched is not None
+    assert dispatched.name == "alias-model"
+    assert dispatched.target == "real-target-model"
+    assert dispatched.group_alias == "applied"
+
+
+def test_dispatched_url_model_returns_none_when_completion_model_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.http_parsing_utils import dispatched_url_model
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    monkeypatch.setitem(proxy_server.general_settings, "completion_model", "forced-model")
+    request: Final = _url_model_request(
+        endpoint=proxy_server.chat_completion,
+        path_params={"model": "url-model"},
+        param_convertors={"model": object()},
+    )
+    assert dispatched_url_model(request, "body-model") is None
+
+
+def test_apply_model_name_aliases_applies_global_then_key_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils.http_parsing_utils import apply_model_name_aliases
+
+    monkeypatch.setattr(litellm, "model_alias_map", {"public-alias": "intermediate-model"})
+    key: Final = UserAPIKeyAuth(aliases={"intermediate-model": "final-model"})
+    assert apply_model_name_aliases("public-alias", key) == "final-model"
+    assert apply_model_name_aliases("unmapped-model", key) == "unmapped-model"
+
+
+@pytest.mark.asyncio
+async def test_can_key_call_model_allows_mixed_direct_and_access_group_grants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.auth import auth_checks
+
+    async def fake_access_group_models(access_group_ids: list[str], prisma_client: object = None) -> list[str]:
+        return ["url-model"] if access_group_ids == ["grp-1"] else []
+
+    monkeypatch.setattr(auth_checks, "get_models_from_access_groups", fake_access_group_models)
+    token: Final = UserAPIKeyAuth(models=["body-model"], access_group_ids=["grp-1"])
+    assert await auth_checks.can_key_call_model(
+        model=["body-model", "url-model"],
+        llm_model_list=None,
+        valid_token=token,
+        llm_router=None,
+    ) is True
+
+
+def test_get_model_from_request_bodyless_azure_route_uses_only_resolved_url_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.constants import URL_MODEL_ALIAS_TARGET_SCOPE_KEY
+    from litellm.proxy.proxy_server import chat_completion
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    request: Final = _url_model_request(
+        endpoint=chat_completion,
+        path_params={"model": "alias-model"},
+        param_convertors={"model": object()},
+        scope_extra={URL_MODEL_ALIAS_TARGET_SCOPE_KEY: ("alias-model", "real-target-model")},
+    )
+    assert (
+        get_model_from_request(
+            request_data={},
+            route="/openai/deployments/alias-model/chat/completions",
+            request=request,
+        )
+        == "real-target-model"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_data", [{}, {"model": "restricted"}], ids=["bodyless", "body_matches_target"])
+async def test_resolved_url_model_target_is_not_realiased_by_key_aliases(
+    monkeypatch: pytest.MonkeyPatch, request_data: dict[str, object]
+) -> None:
+    from litellm.constants import URL_MODEL_ALIAS_TARGET_SCOPE_KEY
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.google_endpoints.endpoints import google_generate_content
+
+    monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
+    request: Final = _url_model_request(
+        endpoint=google_generate_content,
+        path_params={"model_name": "entry"},
+        param_convertors={"model_name": object()},
+        scope_extra={URL_MODEL_ALIAS_TARGET_SCOPE_KEY: ("entry", "restricted")},
+    )
+    resolved: Final = get_model_from_request(
+        request_data=request_data,
+        route="/models/entry:generateContent",
+        request=request,
+    )
+    assert resolved == "restricted"
+
+    restricted_key: Final = UserAPIKeyAuth(models=["allowed"], aliases={"restricted": "allowed"})
+    with pytest.raises(ProxyException):
+        await auth_checks.can_key_call_model(
+            model=resolved,
+            llm_model_list=None,
+            valid_token=restricted_key,
+            llm_router=None,
+        )
+
+    allowed_key: Final = UserAPIKeyAuth(models=["restricted"], aliases={"restricted": "allowed"})
+    assert (
+        await auth_checks.can_key_call_model(
+            model=resolved,
+            llm_model_list=None,
+            valid_token=allowed_key,
+            llm_router=None,
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolve_per_request_model_group_alias_does_not_reapply_key_aliases() -> None:
+    from litellm.proxy.common_request_processing import resolve_per_request_model_group_alias
+    from litellm.router import Router
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "restricted", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"}},
+            {"model_name": "other", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"}},
+        ]
+    )
+    router_settings: Final[dict[str, object]] = {"model_group_alias": {"entry": "restricted"}}
+
+    allowed_key: Final = UserAPIKeyAuth(models=["restricted"], aliases={"restricted": "other"})
+    assert (
+        await resolve_per_request_model_group_alias(
+            requested_model="entry",
+            router_settings=router_settings,
+            user_api_key_dict=allowed_key,
+            llm_router=router,
+        )
+        == "restricted"
+    )
+
+    denied_key: Final = UserAPIKeyAuth(models=["other"], aliases={"restricted": "other"})
+    with pytest.raises(ProxyException):
+        await resolve_per_request_model_group_alias(
+            requested_model="entry",
+            router_settings=router_settings,
+            user_api_key_dict=denied_key,
+            llm_router=router,
+        )
+
+
+@pytest.mark.asyncio
+async def test_per_request_group_alias_accepts_grant_for_the_group_served_by_the_router() -> None:
+    from litellm.proxy.common_request_processing import resolve_per_request_model_group_alias
+    from litellm.router import Router
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "served", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"}}
+        ],
+        model_group_alias={"regional": "served"},
+    )
+    target: Final = await resolve_per_request_model_group_alias(
+        requested_model="entry",
+        router_settings={"model_group_alias": {"entry": "regional"}},
+        user_api_key_dict=UserAPIKeyAuth(models=["entry", "served"]),
+        llm_router=router,
+    )
+    assert target == "regional"
+
+
+_SAP_KEY: Final = {
+    "url": "http://auth.invalid",
+    "clientid": "c",
+    "clientsecret": "s",
+    "serviceurls": {"AI_API_URL": "http://api.invalid"},
+}
+_SAP_KEY_TEXT: Final = json.dumps(_SAP_KEY)
+_GDC_KEY_TEXT: Final = json.dumps({"type": "gdch_service_account", "project": "p", "private_key": "k"})
+_OTHER_GOOGLE_KEY_TEXT: Final = json.dumps({"type": "service_account", "project": "p", "private_key": "k"})
+_CUSTOM_KEY_TEXT: Final = json.dumps({"project": "p", "region": "r"})
+_DOCUMENT_REFUSAL: Final = "api_key is not allowed in request body.*allow_client_side_credentials: true"
+_DOCUMENTS: Final = {
+    "sap-text": _SAP_KEY_TEXT,
+    "sap-dict": _SAP_KEY,
+    "sap-wrapped": json.dumps({"credentials": _SAP_KEY}),
+    "sap-double-encoded": json.dumps(_SAP_KEY_TEXT),
+    "sap-resource-group-only": json.dumps({"resource_group": "rg-other"}),
+    "gdc-text": _GDC_KEY_TEXT,
+    "google-service-account": _OTHER_GOOGLE_KEY_TEXT,
+    "custom": _CUSTOM_KEY_TEXT,
+    "empty-object": {},
+    "whitespace": '  {"project": "p"}  ',
+    "custom-double-encoded": json.dumps(_CUSTOM_KEY_TEXT),
+    "binary": _CUSTOM_KEY_TEXT.encode(),
+}
+_OPERATOR_KEY: Final = "operator-key"
+_DOCUMENT_DEPLOYMENTS: Final = (
+    {"model_name": "sap-grp", "litellm_params": {"model": "sap/gpt-4o", "api_key": _OPERATOR_KEY}},
+    {"model_name": "gdc-grp", "litellm_params": {"model": "gdc/model-a", "api_key": _OPERATOR_KEY}},
+    {"model_name": "openai-grp", "litellm_params": {"model": "openai/gpt-4o", "api_key": _OPERATOR_KEY}},
+    {
+        "model_name": "sap-opt-in",
+        "litellm_params": {"model": "sap/gpt-4o", "api_key": "k", "configurable_clientside_auth_params": ["api_key"]},
+    },
+    {
+        "model_name": "gdc-opt-in",
+        "litellm_params": {"model": "gdc/model-a", "api_key": "k", "configurable_clientside_auth_params": ["api_key"]},
+    },
+    {
+        "model_name": "openai-opt-in",
+        "litellm_params": {
+            "model": "openai/gpt-4o",
+            "api_key": "k",
+            "configurable_clientside_auth_params": ["api_key"],
+        },
+    },
+    {
+        "model_name": "openai-base-only",
+        "litellm_params": {
+            "model": "openai/gpt-4o",
+            "api_key": "k",
+            "configurable_clientside_auth_params": [{"api_base": ".*"}],
+        },
+    },
+)
+_NO_FALLBACKS: Final = "no-fallbacks"
+_OPT_IN_FALLS_BACK_TO_SAP: Final = "opt-in-falls-back-to-sap"
+_OPT_IN_FALLS_BACK_TO_OPTED_IN: Final = "opt-in-falls-back-to-opted-in"
+_OPT_IN_CONTEXT_WINDOW_FALLS_BACK_TO_SAP: Final = "opt-in-context-window-falls-back-to-sap"
+_OPT_IN_CONTENT_POLICY_FALLS_BACK_TO_SAP: Final = "opt-in-content-policy-falls-back-to-sap"
+_ROUTER_FALLBACKS: Final[dict[str, dict[str, object]]] = {
+    _OPT_IN_FALLS_BACK_TO_SAP: {"fallbacks": [{"openai-opt-in": ["sap-grp"]}]},
+    _OPT_IN_FALLS_BACK_TO_OPTED_IN: {"fallbacks": [{"openai-opt-in": ["sap-opt-in", "gdc-opt-in"]}]},
+    _OPT_IN_CONTEXT_WINDOW_FALLS_BACK_TO_SAP: {"context_window_fallbacks": [{"openai-opt-in": ["sap-grp"]}]},
+    _OPT_IN_CONTENT_POLICY_FALLS_BACK_TO_SAP: {"content_policy_fallbacks": [{"openai-opt-in": ["sap-grp"]}]},
+}
+_PROXY_WIDE_OPT_IN: Final = {"allow_client_side_credentials": True}
+
+
 def _document_router(kind: str | None) -> Router | None:
     if kind is None:
         return None
@@ -7390,6 +7750,9 @@ def _is_safe(body: Mapping[str, object], router: str | None, settings: Mapping[s
 def _assert_refused(body: Mapping[str, object], router: str | None, settings: Mapping[str, object]) -> None:
     with pytest.raises(ValueError, match=_DOCUMENT_REFUSAL):
         _is_safe(body, router, settings)
+
+
+_OTHER_MODEL_FALLBACK: Final = [{"model": "openai-grp", "custom_llm_provider": "openai"}]
 
 
 @pytest.mark.parametrize("document", _DOCUMENTS.values(), ids=_DOCUMENTS.keys())

@@ -24,11 +24,11 @@ from typing_extensions import Self
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.proxy.mcp_server.artifact_tools import BuiltinArtifactsServer
 from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
 from litellm.proxy.mcp_server.policy_freshness import validated_listing
 from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_freshness
+from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer
 
 if TYPE_CHECKING:
     from mcp.types import ListToolsResult, PaginatedRequestParams, PaginatedResult
@@ -93,6 +93,9 @@ def _configuration_identity(server: MCPServer) -> str:
                 | (frozenset() if server.issuer_is_anchored else frozenset(("issuer",))),
             ),
             **_auth_profile_secrets_digest(server),
+            "upstream_resource_metadata_url": server.upstream_resource_metadata_url,
+            "use_litellm_resource_url": server.use_litellm_resource_url,
+            "resource_metadata_cache_ttl_seconds": server.resource_metadata_cache_ttl_seconds,
         },
         sort_keys=True,
     )
@@ -118,7 +121,7 @@ def _snapshot(manager: MCPServerManager, database_identity: str) -> CatalogSnaps
             tuple(
                 _configuration_identity(value)
                 for value in servers.values()
-                if isinstance(value, (BuiltinLensServer, BuiltinArtifactsServer))
+                if isinstance(value, (BuiltinLensServer, BuiltinToolServer))
             ),
         ),
         sort_keys=True,
@@ -210,7 +213,7 @@ class CatalogSnapshots:
         expected: Final = snapshot.servers[server.server_id]
         registered: Final = (
             self.manager.live_registry().get(server.server_id)
-            if isinstance(expected, (BuiltinLensServer, BuiltinArtifactsServer))
+            if isinstance(expected, (BuiltinLensServer, BuiltinToolServer))
             else self.manager.registry.get(server.server_id) or self.manager.config_mcp_servers.get(server.server_id)
         )
         if (
@@ -320,7 +323,10 @@ class CatalogSnapshots:
         return (
             snapshot.servers == self.manager.live_registry()
             and not any(server.spec_path for server in self.manager.registry.values())
-            and not any(oauth_endpoints_unresolved(server) for server in snapshot.servers.values())
+            and not any(
+                server.upstream_resource_metadata_url is None and oauth_endpoints_unresolved(server)
+                for server in snapshot.servers.values()
+            )
         )
 
     async def _publish_refresh(self, revision: int | None, *, reuse_unchanged: bool = False) -> None:
@@ -1033,6 +1039,7 @@ async def get_filtered_server_tools(
             listed_generation,
             record_listing=record_listing,
             continuation=params is not None and params.cursor is not None,
+            proxy_logging_obj=proxy_logging_obj,
         )
         if listing_updates is None:
             record()

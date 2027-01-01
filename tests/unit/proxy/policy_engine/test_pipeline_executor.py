@@ -8,10 +8,11 @@ import copy
 import json
 import logging
 import pickle
+from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import chain
-from types import SimpleNamespace
 from typing import Final, Literal
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -29,7 +30,6 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import (
     CustomCodeGuardrail,
 )
-from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.proxy.policy_engine import policy_endpoints
 from litellm.proxy.policy_engine.pipeline_executor import (
     PipelineExecutor,
@@ -43,9 +43,6 @@ from litellm.types.proxy.policy_engine.pipeline_types import (
     PipelineStep,
 )
 from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs
-
-TEAM_A = "team-a"
-TEAM_B = "team-b"
 
 try:
     from fastapi.exceptions import HTTPException
@@ -2698,6 +2695,10 @@ async def test_pipeline_test_run_is_not_counted_in_the_guardrail_prometheus_metr
     assert result["terminal_action"] == "block"
     assert _guardrail_samples("litellm_guardrail_requests_total") == {}
     assert _guardrail_samples("litellm_guardrail_latency_seconds_count") == {}
+
+
+TEAM_A = "team-a"
+TEAM_B = "team-b"
 
 
 def _team_scoped_callback(monkeypatch):

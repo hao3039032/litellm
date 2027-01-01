@@ -1924,6 +1924,7 @@ class OpenAIResponsesHandler(BaseTranslation):
                 if response_model:
                     inputs["model"] = response_model
 
+                original_texts: Final = tuple(texts_to_check) if deliver_ended_stream_rewrites else ()
                 pre_guardrail_tool_calls: Final = _tool_call_shapes(tool_calls_to_check)
                 guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
                     inputs=inputs,
@@ -1952,7 +1953,7 @@ class OpenAIResponsesHandler(BaseTranslation):
                         {
                             task_mappings[task_idx]: rewritten
                             for task_idx, rewritten in enumerate(guardrailed_texts)
-                            if task_idx < len(texts_to_check) and rewritten != texts_to_check[task_idx]
+                            if task_idx < len(original_texts) and rewritten != original_texts[task_idx]
                         }
                     )
                     self._sync_stream_events_with_output_rewrites(responses_so_far, response_obj, rewrites_by_position)
@@ -2310,7 +2311,6 @@ class OpenAIResponsesHandler(BaseTranslation):
         content_position: Final = (output_index, _stream_event_field(event, "content_index"))
         write_field: Final = OpenAIResponsesHandler._write_event_field
         part: Final = _stream_event_field(event, "part")
-        part_field: Final = "reasoning" if isinstance(stream_item_field(part, "reasoning"), str) else "text"
         match _stream_event_field(event, "type"):
             case "response.reasoning_summary_text.delta" if summary_position in rewrites.summaries:
                 write_field(event, "delta", next(rewrites.summary_deltas[summary_position]))
@@ -2324,12 +2324,15 @@ class OpenAIResponsesHandler(BaseTranslation):
                 write_field(event, "delta", next(rewrites.content_deltas[content_position]))
             case "response.reasoning_text.done" if content_position in rewrites.contents:
                 write_field(event, "text", rewrites.contents[content_position])
-            case "response.content_part.added" if content_position in rewrites.contents and stream_item_field(
-                part, part_field
-            ):
-                write_field(part, part_field, rewrites.contents[content_position])
+            case "response.content_part.added" if content_position in rewrites.contents:
+                for field in ("text", "reasoning"):
+                    if stream_item_field(part, field):
+                        write_field(part, field, rewrites.contents[content_position])
             case "response.content_part.done" if content_position in rewrites.contents and part is not None:
-                write_field(part, part_field, rewrites.contents[content_position])
+                for field in [
+                    name for name in ("text", "reasoning") if isinstance(stream_item_field(part, name), str)
+                ] or ["text"]:
+                    write_field(part, field, rewrites.contents[content_position])
             case _:
                 pass
 

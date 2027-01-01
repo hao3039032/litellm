@@ -47,8 +47,8 @@ from litellm.proxy.utils import ProxyLogging
 from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import RustOrganizationRepository, RustTeamRepository, RustUserRepository
 from litellm.types.mcp import MCPAuth, MCPCredentials
-from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer, PinnedMCPTool
 from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
+from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer, PinnedMCPTool
 from tests.unit.proxy.rust_auth_stores import FakeUserStore, RustAuthStores
 
 OAUTH_TEST_ORIGIN: Final = "https://93.184.216.34"
@@ -168,13 +168,8 @@ def patch_proxy_general_settings(settings: dict):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("from_db", (False, True))
-@pytest.mark.parametrize(
-    "strict,explicit,expected_public",
-    ((True, True, True), (True, False, False), (False, False, True)),
-)
-async def test_mcp_publication_list_and_detail_derive_current_status(
-    from_db: bool, strict: bool, explicit: bool, expected_public: bool
-) -> None:
+@pytest.mark.parametrize("explicit", (True, False))
+async def test_mcp_publication_list_and_detail_derive_current_status(from_db: bool, explicit: bool) -> None:
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 
     manager: Final = MCPServerManager()
@@ -185,7 +180,7 @@ async def test_mcp_publication_list_and_detail_derive_current_status(
         auth_type=MCPAuth.api_key,
         available_on_public_internet=True,
         mcp_info={
-            "is_public": not expected_public,
+            "is_public": not explicit,
             "is_public_explicit": not explicit,
             "description": "Keep this description",
         },
@@ -198,7 +193,6 @@ async def test_mcp_publication_list_and_detail_derive_current_status(
 
     with (
         patch("litellm.public_mcp_servers", [server.server_id] if explicit else []),
-        patch("litellm.public_mcp_hub_strict_whitelist", strict),
         patch.object(mgmt_endpoints, "global_mcp_server_manager", manager),
         patch.object(mgmt_endpoints, "get_prisma_client_or_throw", return_value=MagicMock()),
         patch.object(mgmt_endpoints, "get_mcp_server", AsyncMock(return_value=record if from_db else None)),
@@ -214,19 +208,18 @@ async def test_mcp_publication_list_and_detail_derive_current_status(
         assert len(listing) == 1
         for projected in (listing[0], detail):
             assert projected.mcp_info == {
-                "is_public": expected_public,
+                "is_public": explicit,
                 "is_public_explicit": explicit,
                 "description": "Keep this description",
             }
-        assert bool(manager.get_public_mcp_servers()) is expected_public
+        assert bool(manager.get_public_mcp_servers()) is explicit
 
     assert server.mcp_info == original_metadata
     assert record.mcp_info == original_metadata
 
 
 @pytest.mark.parametrize("approval_status", ("pending_review", "rejected", "draft", "active"))
-@pytest.mark.parametrize("strict", (False, True))
-def test_mcp_publication_projection_excludes_unregistered_lifecycle_records(approval_status: str, strict: bool) -> None:
+def test_mcp_publication_projection_excludes_unregistered_lifecycle_records(approval_status: str) -> None:
     from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 
     record: Final = LiteLLM_MCPServerTable(
@@ -240,7 +233,6 @@ def test_mcp_publication_projection_excludes_unregistered_lifecycle_records(appr
     original: Final = record.model_dump()
     with (
         patch("litellm.public_mcp_servers", [record.server_id]),
-        patch("litellm.public_mcp_hub_strict_whitelist", strict),
         patch.object(mgmt_endpoints, "global_mcp_server_manager", MCPServerManager()),
     ):
         for project in (
@@ -10759,7 +10751,11 @@ class TestMCPServerResolutionCharacterization:
 
         server_id: Final = "bound_oauth_status"
         binding: Final = MCPOAuthIdentityBinding(
-            mode=mode, issuer="https://idp.example.com", audiences=["litellm"], principal_claim="sub", caller_field="user_id"
+            mode=mode,
+            issuer="https://idp.example.com",
+            audiences=["litellm"],
+            principal_claim="sub",
+            caller_field="user_id",
         )
         server: Final = MCPServer(
             server_id=server_id,
@@ -12269,3 +12265,30 @@ async def test_mcp_register_application_type_reaches_upstream_or_is_rejected(
             assert posted["application_type"] == application_type
     finally:
         mgmt_endpoints._temporary_mcp_servers.pop(server.server_id, None)
+
+
+def test_deleted_server_names_shared_with_another_server_stay_in_access_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy.management_endpoints import mcp_management_endpoints
+
+    def server(server_id: str, alias: str | None, server_name: str | None) -> SimpleNamespace:
+        return SimpleNamespace(server_id=server_id, alias=alias, server_name=server_name, name=server_name)
+
+    manager: Final = mcp_management_endpoints.global_mcp_server_manager
+    monkeypatch.setattr(
+        manager,
+        "registry",
+        {
+            "deleted-id": server("deleted-id", "deleted-alias", "shared-name"),
+            "survivor-id": server("survivor-id", "survivor-alias", "shared-name"),
+            "shadowing-id": server("shadowing-id", "shadowing-alias", "config-name"),
+        },
+    )
+    monkeypatch.setattr(
+        manager, "config_mcp_servers", {"shadowing-id": server("shadowing-id", "config-alias", "config-name")}
+    )
+    only_answered_by: Final = mcp_management_endpoints._identifiers_only_this_server_answers_to
+
+    assert only_answered_by(server("deleted-id", "deleted-alias", "shared-name")) == ("deleted-id", "deleted-alias")
+    assert only_answered_by(server("shadowing-id", "shadowing-alias", "config-name")) == ("shadowing-alias",)

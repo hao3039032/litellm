@@ -122,7 +122,7 @@ def update_messages_with_model_file_ids(
 
 def responses_file_id(part: Mapping[str, object]) -> str | None:
     fields: Final = as_str_mapping(part.get("file")) if part.get("type") == "file" else part
-    if part.get("type") not in ("input_file", "input_audio", "file") or fields is None:
+    if fields is None:
         return None
     file_id: Final = fields.get("file_id")
     return file_id if isinstance(file_id, str) and file_id else None

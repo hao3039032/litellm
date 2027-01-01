@@ -7263,6 +7263,26 @@ class TestResponsesInputTokens:
         }
         counter.assert_not_awaited()
 
+    def test_web_search_call_without_id_returns_400_naming_id(self):
+        response, counter = self._post_input_tokens(
+            {
+                "model": "gpt-4o",
+                "input": [
+                    {
+                        "type": "web_search_call",
+                        "status": "completed",
+                        "action": {"type": "open_page", "url": "https://example.com/"},
+                    }
+                ],
+            }
+        )
+
+        assert response.status_code == 400, response.text
+        error: Final = response.json()["error"]
+        assert (error["type"], error["param"]) == ("invalid_request_error", "input[0].id")
+        assert "input[0].id: Field required" in error["message"]
+        counter.assert_not_awaited()
+
     def test_invalid_tools_returns_openai_400(self):
         response, counter = self._post_input_tokens({"model": "gpt-4o", "input": "hi", "tools": "not-a-list"})
 
@@ -7273,9 +7293,10 @@ class TestResponsesInputTokens:
         assert error["message"].startswith("tools: ")
         counter.assert_not_awaited()
 
-    def test_invalid_tools_are_dropped_under_drop_params(self) -> None:
+    @pytest.mark.parametrize("flag", ("drop_params", "best_effort"))
+    def test_invalid_tools_are_dropped_under_drop_params(self, flag: str) -> None:
         response, counter = self._post_input_tokens(
-            {"model": "gpt-4o", "input": "hi", "tools": [5, {"type": "web_search"}], "drop_params": True}
+            {"model": "gpt-4o", "input": "hi", "tools": [5, {"type": "web_search"}], flag: True}
         )
 
         assert response.status_code == 200, response.text

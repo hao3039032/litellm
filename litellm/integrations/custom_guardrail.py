@@ -29,7 +29,7 @@ from pydantic import BaseModel, TypeAdapter
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching import DualCache
-from litellm.cost.shared.guardrail_cost import proxy_recorded
+from litellm.cost.shared.guardrail_cost import proxy_recorded, proxy_recorded_entries
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -356,11 +356,11 @@ def _user_api_key_auth_from_request(request_data: Mapping[str, object]) -> "User
 
 def _request_team_id(request_data: Mapping[str, object]) -> str | None:
     """Team id of the key that made the request, from the first metadata bucket that carries one."""
-    params: Final = as_str_mapping(request_data.get("litellm_params"))
-    holders: Final = (request_data,) if params is None else (request_data, params)
+    params: Final = _str_keyed_dict(request_data.get("litellm_params"))
+    holders: Final = (request_data, params) if params is not None else (request_data,)
     for holder in holders:
         for bucket_name in ("metadata", "litellm_metadata"):
-            bucket = as_str_mapping(holder.get(bucket_name))
+            bucket = _str_keyed_dict(holder.get(bucket_name))
             if bucket is not None and "user_api_key_team_id" in bucket:
                 team_id = bucket["user_api_key_team_id"]
                 return team_id if isinstance(team_id, str) and team_id else None
@@ -370,8 +370,8 @@ def _request_team_id(request_data: Mapping[str, object]) -> str | None:
 # interface-ok: call sites that hand a client body to guardrails use it so the key's team is the one they read
 def stamp_request_team_id(request_data: dict[str, object], team_id: str | None) -> None:  # mutable-ok: stamps in place
     """Set the key's team in `metadata`, the first bucket `_request_team_id` reads, over any client value."""
-    metadata: Final = request_data.get("metadata")
-    stamped: Final = {**(as_str_mapping(metadata) or {}), "user_api_key_team_id": team_id}
+    metadata: Final = _str_keyed_dict(request_data.get("metadata"))
+    stamped: Final = {**(metadata or {}), "user_api_key_team_id": team_id}
     request_data["metadata"] = stamped  # rebind-ok: stamping the caller's request is this function's job
 
 
@@ -660,10 +660,10 @@ class CustomGuardrail(CustomLogger):
     records_own_guardrail_information: ClassVar[bool] = False
     logging_only_scope: LoggingOnlyScope | None
     logging_only_continue_on_input_failure: bool
-    scan_tool_descriptions_as_text: bool | None = None
-    scan_tool_calls_as_text: bool | None = None
     team_id: str | None = None
     team_submitted: bool = False
+    scan_tool_descriptions_as_text: bool | None = None
+    scan_tool_calls_as_text: bool | None = None
 
     stream_scope_default: GuardrailStreamScope = DEFAULT_GUARDRAIL_STREAM_SCOPE
     stream_scope_by_hook: tuple[tuple[str, GuardrailStreamScope], ...] = ()
@@ -1728,7 +1728,7 @@ class CustomGuardrail(CustomLogger):
             return False
 
         attached_data: Final = cast(object, data)  # cast-ok: untyped data param
-        if not self.team_scope_allows(as_str_mapping(attached_data) or {}):
+        if not self.team_scope_allows(_str_keyed_dict(attached_data) or {}):
             return False
 
         if self._attached_to_mcp_server(attached_data, event_type):
@@ -2177,8 +2177,6 @@ class CustomGuardrail(CustomLogger):
         # User/System messages are stored in the "input" key, use litellm transformation to get the messages
         #########################################################
         if call_type == CallTypes.responses.value or call_type == CallTypes.aresponses.value:
-            from typing import cast
-
             from litellm.litellm_core_utils.tool_fields import qualified_member_name
             from litellm.responses.litellm_completion_transformation.transformation import (
                 LiteLLMCompletionResponsesConfig,
@@ -2194,6 +2192,22 @@ class CustomGuardrail(CustomLogger):
                 member_name=qualified_member_name,
             )
             return cast(list[AllMessageValues], messages)
+
+        if call_type in (CallTypes.embedding.value, CallTypes.aembedding.value):
+            from litellm.llms.openai.embeddings.guardrail_translation.handler import embedding_input_texts
+            from litellm.types.llms.openai import ChatCompletionTextObject, ChatCompletionUserMessage
+
+            texts: Final = embedding_input_texts(
+                cast("Mapping[str, object]", data).get("input")  # cast-ok: request bodies are keyed by field name
+            )
+            if not texts:
+                return None
+            return [
+                ChatCompletionUserMessage(
+                    role="user",
+                    content=[ChatCompletionTextObject(type="text", text=text) for text in texts],
+                )
+            ]
         return None
 
 
@@ -2313,7 +2327,9 @@ def fold_guardrail_log_entries(
     earlier: StandardLoggingGuardrailInformation,
     later: StandardLoggingGuardrailInformation,
 ) -> StandardLoggingGuardrailInformation:
-    folded: Final = _folded_entry(earlier, later)
+    summed: Final = _folded_entry(earlier, later)
+    # Scans the proxy recorded stay proxy-recorded once folded, so a failed request still bills them.
+    folded: Final = proxy_recorded(summed) if len(proxy_recorded_entries((earlier, later))) == 2 else summed
     logging_obj: Final = request_data.get("litellm_logging_obj")
     model_call_details: Final = as_str_mapping(attribute_or_none(logging_obj, "model_call_details"))
     metadata_dicts: Final = (

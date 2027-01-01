@@ -10,7 +10,8 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
+from contextlib import asynccontextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from io import BytesIO
 from types import MappingProxyType
@@ -1026,6 +1027,30 @@ class AsyncHTTPHandler:
         self._client = client
         self._owns_client = False
 
+    @asynccontextmanager
+    async def isolated_transport(
+        self,
+        transport: httpx.AsyncBaseTransport,
+        *,
+        mounts: Mapping[str, httpx.AsyncBaseTransport | None] | None,
+        ssl_context: ssl.SSLContext,
+        http2: bool,
+        trust_env: bool,
+    ) -> AsyncGenerator["AsyncHTTPHandler", None]:
+        """Keep a request's validated destinations out of the shared connection pool."""
+        async with httpx.AsyncClient(
+            transport=transport,
+            mounts=mounts,
+            timeout=self.timeout,
+            verify=ssl_context,
+            headers=get_default_headers(),
+            cookies=blocked_cookie_jar(),
+            follow_redirects=False,
+            http2=http2,
+            trust_env=trust_env,
+        ) as client:
+            yield AsyncHTTPHandler(client=client, timeout=self.timeout)
+
     def create_client(
         self,
         timeout: float | httpx.Timeout | None,
@@ -1112,7 +1137,7 @@ class AsyncHTTPHandler:
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
         stream: bool = False,
-        extensions: dict[str, Any] | None = None,
+        extensions: Mapping[str, object] | None = None,
     ):
         # Set follow_redirects to UseClientDefault if None
         _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
@@ -1125,7 +1150,7 @@ class AsyncHTTPHandler:
             )
 
         if max_response_bytes is not None:
-            return await self._get_with_response_limit(
+            return await self.get_with_response_limit(
                 url,
                 params=query,
                 headers=request_headers,
@@ -1173,17 +1198,18 @@ class AsyncHTTPHandler:
         else:
             return response
 
-    async def _get_with_response_limit(
+    async def get_with_response_limit(
         self,
         url: str,
         *,
-        params: httpx.QueryParams,
+        params: httpx.QueryParams | None = None,
         headers: httpx.Headers,
         timeout: httpx.Timeout,
         max_bytes: int,
         follow_redirects: bool,
-        extensions: dict[str, Any] | None = None,
+        extensions: Mapping[str, object] | None = None,
     ) -> httpx.Response:
+        """Omit params to preserve the URL's query string, including order and encoding."""
         request: Final = self.client.build_request(
             "GET",
             url,
@@ -1956,7 +1982,7 @@ class HTTPHandler:
         timeout: float | httpx.Timeout | None = None,
         stream: bool = False,
         max_response_bytes: int | None = None,
-        extensions: dict[str, Any] | None = None,
+        extensions: Mapping[str, object] | None = None,
     ):
         # Set follow_redirects to UseClientDefault if None
         _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
@@ -2378,7 +2404,18 @@ def get_async_httpx_client(
         if effective_keepalive_timeout != float(AIOHTTP_KEEPALIVE_TIMEOUT)
         else ""
     )
-    _cache_key_name: Final = "async_httpx_client" + _params_key_name + _keepalive_key_part + llm_provider
+    _session_in_use: Final = _select_matching_shared_session(
+        shared_session=shared_session,
+        expected_keepalive_timeout=effective_keepalive_timeout,
+    )
+    _shared_session_key_part: Final = (
+        f"shared_session_{id(_session_in_use)}"
+        if _session_in_use is not None and AsyncHTTPHandler.should_use_aiohttp_transport()
+        else ""
+    )
+    _cache_key_name: Final = (
+        "async_httpx_client" + _params_key_name + _keepalive_key_part + _shared_session_key_part + llm_provider
+    )
 
     # Lazily initialize the global in-memory client cache to avoid relying on
     # litellm globals being fully populated during import time.

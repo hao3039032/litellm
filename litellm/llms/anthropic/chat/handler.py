@@ -571,7 +571,14 @@ class AnthropicChatCompletion(BaseLLM):
         optional_params.pop("vertex_count_tokens_location", None)
         _is_function_call: Final = False
         messages = copy.deepcopy(messages)
-        headers = AnthropicConfig().validate_environment(
+        from litellm.llms.claude_subscription import ClaudeSubscriptionConfig
+
+        auth_config: Final = (
+            ClaudeSubscriptionConfig()
+            if _STR_KEYED_MAPPING.validate_python(litellm_params).get("anthropic_auth_type") == "claude_subscription"
+            else AnthropicConfig()
+        )
+        headers = auth_config.validate_environment(
             api_key=api_key,
             headers=headers,
             model=model,
@@ -846,6 +853,8 @@ class ModelResponseIterator:
         self._text_offset_sent_for_block: int | None = None
         self._offsets_after_held_prose: Mapping[int, int] = MappingProxyType({})
         self._offsets_after_released_prose: Mapping[int, int] = MappingProxyType({})
+        self._redacted_thinking_block_indexes: frozenset[int] = frozenset()
+        self._released_offsets_sent: bool = False
         self._schemaless_input_started: bool = False
 
         # For handling partial JSON chunks from fragmentation
@@ -1033,7 +1042,8 @@ class ModelResponseIterator:
         Only its first streamed fragment does, since a client that adds up the
         deltas of a stream adds up their numbers too. Prose held back in JSON
         mode does not count, since a JSON answer replaces it. If it is released
-        instead, ``_released_text_offsets`` sends the lengths that include it.
+        instead, ``_released_text_offsets`` and ``_released_offset_fragments``
+        send the lengths that include it.
         """
         if self._held_prose:
             self._offsets_after_held_prose = {
@@ -1054,6 +1064,7 @@ class ModelResponseIterator:
         """
         Handle the redacted thinking content
         """
+        self._redacted_thinking_block_indexes |= {self.thinking_block_index}
         thinking_blocks: Final = [
             ChatCompletionRedactedThinkingBlock(
                 type="redacted_thinking",
@@ -1096,7 +1107,7 @@ class ModelResponseIterator:
 
     def _complete_web_search_call(self, result: dict[str, object], tool_name: str) -> None:
         tool_use_id: Final = result.get("tool_use_id")
-        if not isinstance(tool_use_id, str) or tool_use_id not in self._web_search_calls:
+        if not isinstance(tool_use_id, str):
             return
         self._web_search_calls[tool_use_id] = build_web_search_call(
             tool_id=tool_use_id,
@@ -1179,7 +1190,9 @@ class ModelResponseIterator:
                 if self.current_content_block_type in _THINKING_BLOCK_TYPES:
                     self.thinking_block_index += 1
                 if content_block_start["content_block"]["type"] == "text":
-                    text = self._release_answer_close() + self._hold_prose(content_block_start["content_block"]["text"])
+                    text = self._release_answer_close() + self._hold_prose(
+                        content_block_start["content_block"].get("text") or ""
+                    )
                 elif (
                     content_block_start["content_block"]["type"] == "tool_use"
                     or content_block_start["content_block"]["type"] == "server_tool_use"
@@ -1339,6 +1352,7 @@ class ModelResponseIterator:
                 provider_specific_fields.update(stop_reason_fields)
                 text = self._release_answer_close() + self._drain_split_answer_blocks() + self._release_held_prose()
                 provider_specific_fields.update(self._released_text_offsets())
+                self._released_offsets_sent = True
                 if container:
                     provider_specific_fields["container"] = container
                     # Store container_id and re-emit code_interpreter_results
@@ -1402,7 +1416,11 @@ class ModelResponseIterator:
                             content=text,
                             tool_calls=[tool_use] if tool_use is not None else None,
                             provider_specific_fields=(provider_specific_fields if provider_specific_fields else None),
-                            thinking_blocks=(thinking_blocks if thinking_blocks else None),
+                            thinking_blocks=(
+                                thinking_blocks
+                                or (list(self._released_offset_fragments()) if type_chunk == "message_delta" else None)
+                                or None
+                            ),
                             reasoning_content=reasoning_content,
                             **refusal_fields,
                         ),
@@ -1529,6 +1547,20 @@ class ModelResponseIterator:
             ]
         }
 
+    def _released_offset_fragments(
+        self,
+    ) -> Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]:
+        """
+        The same lengths as one more fragment of each thinking block, for a client
+        that puts blocks together by ``index`` and sends back only the blocks.
+        """
+        return [
+            ChatCompletionRedactedThinkingBlock(type="redacted_thinking", index=index, text_offset=offset)
+            if index in self._redacted_thinking_block_indexes
+            else ChatCompletionThinkingBlock(type="thinking", thinking="", index=index, text_offset=offset)
+            for index, offset in sorted(self._offsets_after_released_prose.items())
+        ]
+
     def _withhold_answer_close(self, text: str) -> str:
         pending: Final = self._withheld_answer_close + text
         body: Final = pending.rstrip()
@@ -1585,10 +1617,20 @@ class ModelResponseIterator:
         text: Final = (
             unsent + self._release_answer_close() + self._drain_split_answer_blocks() + self._release_held_prose()
         )
-        if not text:
+        if not text and (self._released_offsets_sent or not self._offsets_after_released_prose):
             return None
+        self._released_offsets_sent = True
         return ModelResponseStream(
-            choices=[StreamingChoices(index=0, delta=Delta(content=text))],
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(
+                        content=text or None,
+                        provider_specific_fields=dict(self._released_text_offsets()) or None,
+                        thinking_blocks=list(self._released_offset_fragments()) or None,
+                    ),
+                )
+            ],
             id=self.response_id,
             model=self.served_model,
         )

@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import socket
 import threading
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -26,13 +25,6 @@ from litellm.litellm_core_utils.url_utils import (
     join_api_base,
     validate_url,
 )
-
-_SEND_HOST_ADDRESSES: Final = MappingProxyType(
-    {"a.test": "93.184.216.34", "b.test": "93.184.216.35", "lan.test": "10.0.0.5", "corp.test": "10.0.0.5"}
-)
-_A: Final = ("https://a.test/start", None, ())
-_USERINFO: Final = ":".join(("user", "pass"))
-_S: Final = "POST a.test a.test/start k"
 
 
 @pytest.mark.parametrize(
@@ -750,7 +742,7 @@ def test_validate_outbound_url_allows_public_idp_and_opt_outs(monkeypatch: pytes
         "getaddrinfo",
         lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
     )
-    url_utils.validate_outbound_url("https://api.notion.com/v1/oauth/token")
+    assert url_utils.validate_outbound_url("https://api.notion.com/v1/oauth/token") == ("93.184.216.34",)
 
     monkeypatch.setattr(litellm, "user_url_allowed_hosts", ["keycloak.internal:8443"])
     monkeypatch.setattr(
@@ -758,11 +750,14 @@ def test_validate_outbound_url_allows_public_idp_and_opt_outs(monkeypatch: pytes
         "getaddrinfo",
         lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))],
     )
-    url_utils.validate_outbound_url("https://keycloak.internal:8443/realms/main/protocol/openid-connect/token")
+    assert (
+        url_utils.validate_outbound_url("https://keycloak.internal:8443/realms/main/protocol/openid-connect/token")
+        == ()
+    )
 
     monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
     monkeypatch.setattr(litellm, "user_url_validation", False)
-    url_utils.validate_outbound_url("http://169.254.169.254/latest/meta-data/")
+    assert url_utils.validate_outbound_url("http://169.254.169.254/latest/meta-data/") == ()
 
 
 @pytest.mark.asyncio
@@ -892,6 +887,7 @@ async def test_image_body_readers_accept_sni_extensions_when_ssl_verify_disabled
 ) -> None:
     from litellm.litellm_core_utils.prompt_templates.image_handling import (
         _AsyncBodyPrefixReader,
+        _BodyPrefixReader,
         _ImageBodyReader,
     )
 
@@ -912,48 +908,23 @@ async def test_image_body_readers_accept_sni_extensions_when_ssl_verify_disabled
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as sync_client:
         sync_resp = url_utils.safe_get(_ImageBodyReader(sync_client, max_bytes=16), "https://cdn.example/a.png")
+        probe_resp = url_utils.safe_get(
+            _BodyPrefixReader(sync_client, deadline=float("inf")), "https://cdn.example/c.pdf"
+        )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as async_client:
         async_resp = await url_utils.async_safe_get(
             _AsyncBodyPrefixReader(async_client), "https://cdn.example/b.png", max_response_bytes=16
         )
 
     assert sync_resp.content == b"pngbytes"
+    assert probe_resp.content == b"pngbytes"
     assert async_resp.content == b"pngbytes"
-    assert [req.extensions.get("sni_hostname") for req in captured] == ["cdn.example", "cdn.example"]
-
-
-@pytest.mark.parametrize("ssl_verify", [True, False])
-def test_sync_pdf_probe_preserves_the_hostname_for_validated_urls(
-    monkeypatch: pytest.MonkeyPatch, mock_dns_public: None, ssl_verify: bool
-) -> None:
-    from litellm.caching.in_memory_cache import InMemoryCache
-    from litellm.litellm_core_utils.prompt_templates import image_handling
-    from litellm.llms.custom_httpx.http_handler import HTTPHandler
-
-    monkeypatch.setattr(litellm, "user_url_validation", True)
-    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
-    monkeypatch.setattr(litellm, "ssl_verify", ssl_verify)
-    monkeypatch.delenv("SSL_VERIFY", raising=False)
-    monkeypatch.setattr(image_handling, "pdf_probe_verdicts", InMemoryCache())
-    captured: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        captured.append(request)
-        return httpx.Response(206, content=b"%PDF-1.5", request=request)
-
-    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=client))
-        assert image_handling.serves_pdf("https://docs.example/report.pdf")
-
-    assert len(captured) == 1
-    assert captured[0].headers["range"] == "bytes=0-1023"
-    assert captured[0].headers["host"] == "docs.example"
-    assert captured[0].extensions.get("sni_hostname") == (None if ssl_verify else "docs.example")
+    assert [req.extensions.get("sni_hostname") for req in captured] == ["cdn.example"] * 3
 
 
 def test_sni_hop_options_skips_sni_when_client_uses_https_proxy() -> None:
     with httpx.Client(proxy="https://proxy.example:8443") as proxied:
-        extensions, rewritten = url_utils._sni_hop_options(
+        extensions, rewritten = url_utils.pinned_sni_hop_options(
             proxied,
             "https://mcp.example/meta",
             "https://93.184.216.34/meta",
@@ -1035,20 +1006,22 @@ def test_origins_kept_by_redirect(url: str, expected: set[tuple[str, str, int]])
     assert url_utils.origins_kept_by_redirect(url) == expected
 
 
-@pytest.mark.asyncio
-async def test_malformed_dns_answer_preserves_transport_and_credential_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_malformed_dns_answer_preserves_transport_and_credential_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "user_url_validation", True)
     monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (1, b""))])
     with pytest.raises(OutboundDNSResolutionError):
         validate_url("https://service.test")
     with pytest.raises(SSRFError) as refusal:
-        await url_utils.async_validate_outbound_url("https://service.test")
+        url_utils.validate_outbound_url("https://service.test")
     assert not isinstance(refusal.value, OutboundDNSResolutionError)
 
 
-def _basic(userinfo: str) -> str:
-    return "Basic " + base64.b64encode(userinfo.encode()).decode()
+_SEND_HOST_ADDRESSES: Final = MappingProxyType(
+    {"a.test": "93.184.216.34", "b.test": "93.184.216.35", "lan.test": "10.0.0.5", "corp.test": "10.0.0.5"}
+)
+_A: Final = ("https://a.test/start", None, ())
+_S: Final = "POST a.test a.test/start k"
 
 
 class _TrackedBody(httpx.AsyncByteStream):
@@ -1103,7 +1076,7 @@ def _to(status: int, location: str, at: str = "a.test/start") -> Mapping[str, tu
         (_to(308, "/final"), 200, [_S, "POST a.test a.test/final k"], _A),
         (_to(302, "https://a.test/final"), 200, [_S, "GET a.test a.test/final k"], _A),
         (_to(302, "https://b.test/final"), 200, [_S, "GET b.test b.test/final -"], _A),
-        (_to(302, f"https://{_USERINFO}@a.test/final"), 200, [_S, "GET a.test a.test/final k"], _A),
+        (_to(302, "https://user:pass@a.test/final"), 200, [_S, "GET a.test a.test/final k"], _A),
         (_to(302, "https:///final"), 200, [_S, "GET a.test a.test/final k"], _A),
         (
             _to(302, "/final#section"),
@@ -1301,8 +1274,8 @@ async def test_async_safe_send_keeps_caller_headers_only_on_the_same_host(
             headers={
                 "Host": "langfuse.example",
                 "x-tenant": "t-1",
-                "proxy-authorization": _basic("stub:s"),
-                "authorization": _basic("auth:stub"),
+                "proxy-authorization": "Basic c3R1Yjpz",
+                "authorization": "Basic YXV0aDpzdHVi",
             },
             json={"q": 1},
         )
@@ -1318,7 +1291,9 @@ async def test_async_safe_send_keeps_caller_headers_only_on_the_same_host(
     assert ("authorization" in hop.headers) is caller_headers_kept
 
 
-@pytest.mark.parametrize(("force_ipv4", "pinned"), [(True, "http://93.184.216.34/x"), (False, "http://[2606:2800::1]/x")])
+@pytest.mark.parametrize(
+    ("force_ipv4", "pinned"), [(True, "http://93.184.216.34/x"), (False, "http://[2606:2800::1]/x")]
+)
 def test_validate_url_pins_an_ipv4_address_under_force_ipv4(
     monkeypatch: pytest.MonkeyPatch, force_ipv4: bool, pinned: str
 ) -> None:

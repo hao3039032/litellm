@@ -25,11 +25,11 @@ from unittest.mock import MagicMock
 
 import pytest
 import respx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-from starlette.requests import Request
 
+from litellm.caching.dual_cache import DualCache
 from litellm.proxy._types import (
     LiteLLMRoutes,
     LitellmUserRoles,
@@ -41,75 +41,15 @@ from litellm.proxy.auth.auth_utils import pass_through_request_is_open
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import (
     get_api_key,
-    pass_through_auth_off,
-    pass_through_key,
     run_centralized_common_checks,
 )
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+from litellm.proxy.auth.user_api_key_auth import pass_through_auth_off, pass_through_key
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     InitPassThroughEndpointHelpers,
     _register_pass_through_endpoint,
 )
 from litellm.proxy.proxy_server import openai_exception_handler
-
-_MISSING: Final = "missing"
-_AUTH_SPELLINGS: Final[tuple[tuple[object, bool], ...]] = (
-    (True, True),
-    ("true", True),
-    ("True", True),
-    ("TRUE", True),
-    ("TrUe", True),
-    ("yes", True),
-    ("YeS", True),
-    ("y", True),
-    ("on", True),
-    ("t", True),
-    ("1", True),
-    (1, True),
-    (1.0, True),
-    (None, False),
-    ("", False),
-    ("maybe", False),
-    (2, False),
-    ([], False),
-    (False, False),
-    ("false", False),
-    ("FALSE", False),
-    ("  false ", False),
-    ("  true ", False),
-    ("no", False),
-    ("n", False),
-    ("off", False),
-    ("f", False),
-    ("0", False),
-    (0, False),
-    (0.0, False),
-)
-_ROW_IDS: Final[tuple[str, ...]] = tuple(f"{type(auth).__name__}-{auth!r}" for auth, _ in _AUTH_SPELLINGS)
-_KEY_STUB: Final = "stub-key-a"
-_MASTER_KEY_STUB: Final = "stub-master-key-a"
-_ENDPOINT_ID: Final = "auth-spelling"
-_ROUTE: Final = "/auth-spelling"
-_UPSTREAM: Final = "http://127.0.0.1:9/auth-spelling"
-_SPLIT_ROUTE: Final = "/split-methods"
-_OPEN_GET: Final = {"id": "split-get", "path": _SPLIT_ROUTE, "target": _UPSTREAM, "methods": ["GET"], "auth": False}
-_CLOSED_POST: Final = {"id": "split-post", "path": _SPLIT_ROUTE, "target": _UPSTREAM, "methods": ["POST"], "auth": True}
-_OPEN_ANY_METHOD: Final = {"id": "split-any", "path": _SPLIT_ROUTE, "target": _UPSTREAM, "auth": False}
-_CLOSED_GET: Final = {
-    "id": "split-closed-get",
-    "path": _SPLIT_ROUTE,
-    "target": _UPSTREAM,
-    "methods": ["GET"],
-    "auth": True,
-}
-_REGISTERED_OPEN_ANY_METHOD: Final = {"endpoint_id": "split-any", "path": _SPLIT_ROUTE, "type": "exact", "auth": False}
-_REGISTERED_CLOSED_GET: Final = {
-    "endpoint_id": "split-closed-get",
-    "path": _SPLIT_ROUTE,
-    "type": "exact",
-    "auth": True,
-    "methods": ["GET"],
-}
 
 
 def test_passthrough_auth_defaults_to_true():
@@ -209,6 +149,48 @@ def test_mapped_pass_through_route_authenticates_the_litellm_user_api_key_header
     assert pass_through_key(request, route, None, "provider-key") == "sk-proxy"
 
 
+_MISSING: Final = "missing"
+
+_AUTH_SPELLINGS: Final[tuple[tuple[object, bool], ...]] = (
+    (True, True),
+    ("true", True),
+    ("True", True),
+    ("TRUE", True),
+    ("TrUe", True),
+    ("yes", True),
+    ("YeS", True),
+    ("y", True),
+    ("on", True),
+    ("t", True),
+    ("1", True),
+    (1, True),
+    (1.0, True),
+    (None, False),
+    ("", False),
+    ("maybe", False),
+    (2, False),
+    ([], False),
+    (False, False),
+    ("false", False),
+    ("FALSE", False),
+    ("  false ", False),
+    ("  true ", False),
+    ("no", False),
+    ("n", False),
+    ("off", False),
+    ("f", False),
+    ("0", False),
+    (0, False),
+    (0.0, False),
+)
+_ROW_IDS: Final[tuple[str, ...]] = tuple(f"{type(auth).__name__}-{auth!r}" for auth, _ in _AUTH_SPELLINGS)
+_KEY_STUB: Final = "stub-key-a"
+_MASTER_KEY_STUB: Final = "stub-master-key-a"
+_ENDPOINT_ID: Final = "auth-spelling"
+_ROUTE: Final = "/auth-spelling"
+_UPSTREAM: Final = "http://127.0.0.1:9/auth-spelling"
+
+
 def _endpoint(auth: object) -> dict[str, object]:
     raw: Final[dict[str, object]] = {"id": _ENDPOINT_ID, "path": _ROUTE, "target": _UPSTREAM}
     return raw if auth == _MISSING else raw | {"auth": auth}
@@ -220,16 +202,10 @@ def registry_cleanup() -> Iterator[None]:
     InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id=_ENDPOINT_ID)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(("auth", "key_required"), [*_AUTH_SPELLINGS, (_MISSING, True)], ids=[*_ROW_IDS, "missing"])
-async def test_runtime_check_reads_every_spelling_of_auth_the_way_registration_does(
-    auth: object, key_required: bool
-) -> None:
+def test_runtime_check_reads_every_spelling_of_auth_the_way_registration_does(auth: object, key_required: bool) -> None:
     is_open: Final = pass_through_request_is_open(
-        request=MagicMock(headers={}),
-        route=_ROUTE,
-        endpoints=[_endpoint(auth)],
-        default_auth=True,
+        [_endpoint(auth)], _ROUTE, Request(scope={"type": "http", "method": "GET"}), default_auth=True
     )
 
     assert is_open is not key_required
@@ -269,7 +245,7 @@ async def test_a_non_admin_key_needs_a_grant_for_every_spelling_that_requires_au
     endpoint: Final = _endpoint(auth)
     for name, value in {
         "prisma_client": None,
-        "user_api_key_cache": UserApiKeyCache(),
+        "user_api_key_cache": DualCache(),
         "general_settings": {"pass_through_endpoints": [endpoint]},
         "llm_router": None,
         "user_custom_auth": None,
@@ -316,6 +292,11 @@ async def test_registration_enforces_every_spelling_of_auth_the_same_way_on_both
     assert (f"{_ROUTE}/*" in LiteLLMRoutes.openai_routes.value) is enforced
 
 
+_SPLIT_ROUTE: Final = "/split-methods"
+_OPEN_GET: Final = {"id": "split-get", "path": _SPLIT_ROUTE, "target": _UPSTREAM, "methods": ["GET"], "auth": False}
+_CLOSED_POST: Final = {"id": "split-post", "path": _SPLIT_ROUTE, "target": _UPSTREAM, "methods": ["POST"], "auth": True}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "entries", [[_OPEN_GET, _CLOSED_POST], [_CLOSED_POST, _OPEN_GET]], ids=["open-first", "closed-first"]
@@ -346,20 +327,16 @@ async def test_entries_sharing_a_path_are_read_per_method(
     assert response.status_code == status, response.text
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("entry", "key_required"),
     [(_OPEN_GET, True), ({"path": _SPLIT_ROUTE, "target": _UPSTREAM, "auth": False}, False)],
     ids=["entry-with-methods", "entry-without-methods"],
 )
-async def test_a_request_without_a_method_matches_only_an_entry_without_methods(
+def test_a_request_without_a_method_matches_only_an_entry_without_methods(
     entry: dict[str, object], key_required: bool
 ) -> None:
     is_open: Final = pass_through_request_is_open(
-        request=Request(scope={"type": "http", "headers": []}),
-        route=_SPLIT_ROUTE,
-        endpoints=[entry],
-        default_auth=True,
+        [entry], _SPLIT_ROUTE, Request(scope={"type": "http", "headers": []}), default_auth=True
     )
 
     assert is_open is not key_required
@@ -395,6 +372,16 @@ def test_the_key_header_is_read_from_the_entry_for_the_request_method(method: st
     assert api_key == expected
 
 
+_OPEN_ANY_METHOD: Final = {"id": "split-any", "path": _SPLIT_ROUTE, "target": _UPSTREAM, "auth": False}
+_CLOSED_GET: Final = {
+    "id": "split-closed-get",
+    "path": _SPLIT_ROUTE,
+    "target": _UPSTREAM,
+    "methods": ["GET"],
+    "auth": True,
+}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "entries",
@@ -406,13 +393,23 @@ async def test_overlapping_entries_with_different_auth_keep_auth_on(
     entries: list[dict[str, object]], method: str, key_required: bool
 ) -> None:
     is_open: Final = pass_through_request_is_open(
-        request=Request(scope={"type": "http", "method": method, "path": _SPLIT_ROUTE, "headers": []}),
-        route=_SPLIT_ROUTE,
-        endpoints=entries,
+        entries,
+        _SPLIT_ROUTE,
+        Request(scope={"type": "http", "method": method, "path": _SPLIT_ROUTE, "headers": []}),
         default_auth=True,
     )
 
     assert is_open is not key_required
+
+
+_REGISTERED_OPEN_ANY_METHOD: Final = {"endpoint_id": "split-any", "path": _SPLIT_ROUTE, "type": "exact", "auth": False}
+_REGISTERED_CLOSED_GET: Final = {
+    "endpoint_id": "split-closed-get",
+    "path": _SPLIT_ROUTE,
+    "type": "exact",
+    "auth": True,
+    "methods": ["GET"],
+}
 
 
 @pytest.mark.parametrize("closed_first", [False, True], ids=["open-first", "closed-first"])
@@ -442,15 +439,14 @@ def test_overlapping_entries_with_different_auth_keep_the_route_grant_check(
     assert allowed is not grant_required
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(("method", "key_required"), [("HEAD", False), ("GET", False), ("POST", True)])
-async def test_a_head_request_reads_the_entry_for_get(method: str, key_required: bool) -> None:
+def test_a_head_request_reads_the_entry_for_get(method: str, key_required: bool) -> None:
     open_get: Final = {"id": "open-get", "path": _SPLIT_ROUTE, "target": _UPSTREAM, "methods": ["GET"], "auth": False}
     closed_post: Final = {"id": "closed-post", "path": _SPLIT_ROUTE, "target": _UPSTREAM, "methods": ["POST"]}
     is_open: Final = pass_through_request_is_open(
-        request=Request(scope={"type": "http", "method": method, "path": _SPLIT_ROUTE, "headers": []}),
-        route=_SPLIT_ROUTE,
-        endpoints=[open_get, closed_post],
+        [open_get, closed_post],
+        _SPLIT_ROUTE,
+        Request(scope={"type": "http", "method": method, "path": _SPLIT_ROUTE, "headers": []}),
         default_auth=True,
     )
 
@@ -486,8 +482,7 @@ def test_a_head_request_is_forwarded_by_its_own_entry(
     assert (found or {}).get("endpoint_id") == served_by
 
 
-@pytest.mark.asyncio
-async def test_an_open_head_entry_serves_head_next_to_a_protected_get_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_open_head_entry_serves_head_next_to_a_protected_get_entry(monkeypatch: pytest.MonkeyPatch) -> None:
     open_head: Final = {
         "id": "open-head",
         "path": _SPLIT_ROUTE,
@@ -496,9 +491,9 @@ async def test_an_open_head_entry_serves_head_next_to_a_protected_get_entry(monk
         "auth": False,
     }
     is_open: Final = pass_through_request_is_open(
-        request=Request(scope={"type": "http", "method": "HEAD", "path": _SPLIT_ROUTE, "headers": []}),
-        route=_SPLIT_ROUTE,
-        endpoints=[_CLOSED_GET, open_head],
+        [_CLOSED_GET, open_head],
+        _SPLIT_ROUTE,
+        Request(scope={"type": "http", "method": "HEAD", "path": _SPLIT_ROUTE, "headers": []}),
         default_auth=True,
     )
     monkeypatch.setattr(

@@ -29,6 +29,7 @@ from litellm.types.llms.openai import (
     MCPListToolsCompletedEvent,
     MCPListToolsFailedEvent,
     MCPListToolsInProgressEvent,
+    ResponseAPIUsage,
     ResponseInputParam,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
@@ -504,6 +505,18 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
         if isinstance(self.base_iterator, BaseResponsesAPIStreamingIterator):
             self.base_iterator._restore_provider_response_headers(logged_event)
 
+    def usage_with_missing_counts_filled(self, usage: object) -> ResponseAPIUsage | None:
+        base: Final = self.base_iterator
+        return (
+            base.usage_with_missing_counts_filled(usage)
+            if isinstance(base, BaseResponsesAPIStreamingIterator)
+            else None
+        )
+
+    def _with_billed_usage(self, response: ResponsesAPIResponse) -> ResponsesAPIResponse:
+        filled: Final = self.usage_with_missing_counts_filled(response.usage)
+        return response if filled is None else response.model_copy(update={"usage": filled})
+
     def _round_billed_early(self) -> bool:
         return self._bridged_round_billed is not None and self._bridged_round_billed is self.base_iterator
 
@@ -726,7 +739,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             if self._round_billing is not None and not self._round_billed_early():
                 self._round_billing.complete_round(
                     chunk,
-                    response_obj,
+                    self._with_billed_usage(response_obj),
                     (*self._composed_output, *_output_items(response_obj)),
                     self._restore_round_headers,
                 )
@@ -761,7 +774,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             return chunk
         if not self._round_billed_early():
             self._round_billing.complete_round(
-                chunk, response_obj, _output_items(response_obj), self._restore_round_headers
+                chunk, self._with_billed_usage(response_obj), _output_items(response_obj), self._restore_round_headers
             )
         client_response: Final = self._round_billing.charge_final_round(
             chunk, response_obj, self._restore_round_headers
@@ -1016,6 +1029,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             self.base_iterator = None
             return
 
+        from litellm.responses.litellm_completion_transformation.transformation import routes_to_snowflake
         from litellm.responses.main import aresponses  # noqa: TID251  # follow-up call without MCP logic
         from litellm.responses.mcp.litellm_proxy_mcp_handler import (
             LiteLLM_Proxy_MCP_Handler,
@@ -1027,12 +1041,16 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
                 persistence_disabled: Final = LiteLLM_Proxy_MCP_Handler.is_persistence_disabled(
                     self.original_request_params
                 )
+                requested_model: Final = self.original_request_params.get("model")
+                provider_param: Final = self.original_request_params.get("custom_llm_provider")
+                requested_provider: Final = provider_param if isinstance(provider_param, str) else None
 
                 follow_up_input: Final = LiteLLM_Proxy_MCP_Handler.create_follow_up_input(
                     response=self.collected_response,
                     tool_results=self.tool_results,
                     original_input=self._follow_up_history,
                     preserve_reasoning=persistence_disabled,
+                    text_before_reasoning=routes_to_snowflake(str(requested_model or ""), requested_provider),
                 )
                 self._follow_up_history = cast(  # cast-ok: helper returns valid input items
                     "ResponseInputParam", follow_up_input

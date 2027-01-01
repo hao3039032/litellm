@@ -28,22 +28,22 @@ from litellm.proxy._types import (
     SpecialMCPServerNames,
     UserAPIKeyAuth,
 )
+from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     CatalogEntitlements,
-    MCPRequestHandler,
     MCPServerAccess,
+    MCPRequestHandler,
     UnloadableEntitlementError,
     _agent_capped_servers,
     is_mcp_admitted_user_subject,
 )
-from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.proxy.utils import InternalUsageCache
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.types.agents import AgentCaller
 from litellm.types.mcp import MCPAuth
-from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
+from litellm.types.agents import AgentCaller
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 
@@ -125,7 +125,7 @@ async def test_catalog_entitlement_transient_failure_recovers_for_next_caller(
         failed: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
         recovered: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
 
-    assert failed is None
+    assert failed == []
     assert recovered == ["allowed"]
     assert read.await_count == 2
 
@@ -4036,7 +4036,9 @@ class TestMCPDelegateAuthToUpstream:
 
     @staticmethod
     def _serve_as_the_gateway_registry(monkeypatch: pytest.MonkeyPatch, manager: MCPServerManager) -> None:
-        monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
+        monkeypatch.setattr(
+            "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager
+        )
 
     @pytest.mark.parametrize(
         "general_settings, expected",
@@ -12670,6 +12672,7 @@ async def test_token_minted_credential_lists_tools_for_every_scope_shape(
         transport=MCPTransport.http,
     )
     database = _session_credential_storage(rust_auth_stores, user)
+    rust_auth_stores.team.rows["team-eng"] = LiteLLM_TeamTable(team_id="team-eng").model_dump()
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     tool = Tool(name="eng_server-list_repos", description="list repos", inputSchema={"type": "object"})

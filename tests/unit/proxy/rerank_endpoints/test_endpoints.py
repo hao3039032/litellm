@@ -256,6 +256,24 @@ async def test_a_guardrails_retry_after_reaches_the_client_under_the_proxys_head
 
 
 @pytest.mark.asyncio
+async def test_a_routing_callbacks_proxy_exception_keeps_its_retry_after(monkeypatch: pytest.MonkeyPatch):
+    refusal: Final = ProxyException(
+        message="capacity_limit",
+        type="throttling_error",
+        param=None,
+        code=429,
+        headers={"Retry-After": "17", "X-Test-Reason": "capacity_limit", "Authorization": "<CALLBACK_CREDENTIAL>"},
+    )
+
+    error: Final = await _rerank_failure(
+        refusal, raised_before_routing=False, monkeypatch=monkeypatch, headers=((b"x-litellm-call-id", b"call-1"),)
+    )
+
+    assert error.code == "429"
+    assert error.headers == {"Retry-After": "17", "X-Test-Reason": "capacity_limit", "x-litellm-call-id": "call-1"}
+
+
+@pytest.mark.asyncio
 async def test_a_rejection_raised_before_routing_keeps_its_own_status(monkeypatch: pytest.MonkeyPatch):
     """A ProxyException stores its status as the string ``code``, which the tail used to
     miss and rewrap as a 500 while keeping the 4xx type and param."""
@@ -383,3 +401,46 @@ def test_failed_rerank_spend_row_records_arerank(
         end_time=db_call["end_time"],
     )
     assert (payload["status"], payload["call_type"]) == ("failure", "arerank")
+
+
+@pytest.mark.parametrize("path", ["/v2/rerank", "/v1/rerank", "/rerank"])
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        (
+            "application/x-www-form-urlencoded",
+            json.dumps({"model": "rerank-model", "query": "q", "documents": ["a"]}).encode(),
+        ),
+        (
+            "multipart/form-data; boundary=abc",
+            b'--abc\r\nContent-Disposition: form-data; name="query"\r\n\r\nq\r\n--abc--\r\n',
+        ),
+    ],
+)
+def test_a_form_labelled_body_auth_already_read_answers_a_415_naming_the_json_header(
+    monkeypatch: pytest.MonkeyPatch, path: str, content_type: str, body: bytes
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+    from litellm.proxy.rerank_endpoints.endpoints import router as rerank_router
+
+    async def auth_that_reads_the_body(request: Request) -> UserAPIKeyAuth:
+        await read_request_body(request)
+        return UserAPIKeyAuth()
+
+    monkeypatch.setattr(proxy_server_mod, "proxy_logging_obj", MagicMock(post_call_failure_hook=AsyncMock()))
+    app: Final = FastAPI()
+    app.include_router(rerank_router)
+    app.add_exception_handler(ProxyException, proxy_server_mod.openai_exception_handler)
+    app.dependency_overrides[user_api_key_auth] = auth_that_reads_the_body
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response: Final = client.post(path, content=body, headers={"content-type": content_type})
+
+    assert response.status_code == 415, response.text
+    assert response.json()["error"] == {
+        "message": "Send the request body as JSON with the header 'Content-Type: application/json'",
+        "type": "invalid_request_error",
+        "param": "content-type",
+        "code": "415",
+    }

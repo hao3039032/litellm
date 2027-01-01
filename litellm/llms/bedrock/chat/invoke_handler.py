@@ -45,6 +45,7 @@ from litellm.llms.custom_httpx.stream_close import (
 from litellm.types.llms.bedrock import *
 from litellm.types.llms.openai import (
     AllMessageValues,
+    ChatCompletionAnnotation,
     ChatCompletionRedactedThinkingBlock,
     ChatCompletionThinkingBlock,
     ChatCompletionToolCallChunk,
@@ -56,6 +57,7 @@ from litellm.types.utils import (
     Function,
     ModelResponse,
     ModelResponseStream,
+    ServerToolUse,
     StreamingChoices,
     Usage,
 )
@@ -80,7 +82,7 @@ from ..common_utils import (
 )
 
 bedrock_tool_name_mappings: Final[InMemoryCache] = InMemoryCache(max_size_in_memory=50, default_ttl=600)
-from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig, is_nova_grounding_tool_use
 
 if TYPE_CHECKING:
     from botocore.eventstream import EventStreamMessage
@@ -660,12 +662,18 @@ class AWSEventStreamDecoder:
         self.response_id: str | None = None
         self.json_mode = json_mode
         self._current_tool_name: str | None = None
+        self._used_nova_grounding = False
         self._thinking_ran = False
         self._thinking_block_index = -1
         self._thinking_content_block_index: int | None = None
+        self._unsent_thinking_text_offset = 0
         self._provider_reasoning_tokens: int | None = None
         self._llama_prompt_tokens: int | None = None
         self._streamed_content_length = 0
+        self._content_block_index: int | None = None
+        self._content_block_start = 0
+        self._content_block_citations: tuple[CitationReferenceBlock, ...] = ()
+        self._last_text_span = (0, 0)
 
     def check_empty_tool_call_args(self) -> bool:
         """
@@ -711,7 +719,8 @@ class AWSEventStreamDecoder:
 
         thinking_blocks_list: Final[list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]] = []
         _thinking_block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock | None = None
-        starts_block: Final = self._thinking_content_block_index != content_block_index
+        if self._thinking_content_block_index != content_block_index:
+            self._unsent_thinking_text_offset = self._streamed_content_length
         index: Final = self._thinking_block_index_for(content_block_index)
 
         if "text" in thinking_block:
@@ -729,13 +738,21 @@ class AWSEventStreamDecoder:
             )
         if _thinking_block is not None:
             # A thinking block is signed over the text written before it, so a block
-            # that follows text carries the length of that text on its first fragment.
-            if not (starts_block and self._streamed_content_length):
+            # that follows text carries the length of that text on its first fragment
+            # that has content. An empty fragment with a length reads as a block placed
+            # after it ended.
+            has_content: Final = bool(
+                thinking_block.get("text") or thinking_block.get("signature") or "redactedContent" in thinking_block
+            )
+            text_offset: Final = self._unsent_thinking_text_offset if has_content else 0
+            if has_content:
+                self._unsent_thinking_text_offset = 0
+            if not text_offset:
                 thinking_blocks_list.append(_thinking_block)
             elif _thinking_block["type"] == "thinking":
-                thinking_blocks_list.append({**_thinking_block, "text_offset": self._streamed_content_length})
+                thinking_blocks_list.append({**_thinking_block, "text_offset": text_offset})
             else:
-                thinking_blocks_list.append({**_thinking_block, "text_offset": self._streamed_content_length})
+                thinking_blocks_list.append({**_thinking_block, "text_offset": text_offset})
         return thinking_blocks_list
 
     def _initialize_converse_response_id(self, chunk_data: dict):
@@ -770,6 +787,9 @@ class AWSEventStreamDecoder:
                 _response_tool_name: Final = start_obj["toolUse"]["name"]
                 response_tool_name: Final = get_bedrock_tool_name(response_tool_name=_response_tool_name)
                 self._current_tool_name = response_tool_name
+                self._used_nova_grounding = self._used_nova_grounding or is_nova_grounding_tool_use(
+                    start_obj["toolUse"]
+                )
 
                 # When json_mode is True, suppress the internal json_tool_call
                 # and convert its content to text in delta events instead
@@ -839,6 +859,8 @@ class AWSEventStreamDecoder:
             thinking_blocks = self.translate_thinking_blocks(delta_obj["reasoningContent"], index)
             if thinking_blocks and len(thinking_blocks) > 0 and reasoning_content is None:
                 reasoning_content = ""  # set to non-empty string to ensure consistency with Anthropic
+        elif "citation" in delta_obj:
+            self._content_block_citations += (delta_obj["citation"],)
         elif "citationsContent" in delta_obj:
             # Handle Nova grounding citations in streaming responses
             provider_specific_fields = {
@@ -876,6 +898,18 @@ class AWSEventStreamDecoder:
             }
         return tool_use
 
+    def _flush_content_block_annotations(self) -> tuple[ChatCompletionAnnotation, ...]:
+        citations: Final = self._content_block_citations
+        self._content_block_citations = ()
+        if self._streamed_content_length > self._content_block_start:
+            self._last_text_span = (self._content_block_start, self._streamed_content_length)
+        return tuple(
+            AmazonConverseConfig.citation_to_annotation(
+                citation, start_index=self._last_text_span[0], end_index=self._last_text_span[1]
+            )
+            for citation in citations
+        )
+
     def converse_chunk_parser(self, chunk_data: dict) -> ModelResponseStream:
         try:
             # Capture the conversationId from the first messageStart event
@@ -890,6 +924,7 @@ class AWSEventStreamDecoder:
             provider_specific_fields: dict[str, object] = {}
             reasoning_content: str | None = None
             thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None = None
+            annotations: tuple[ChatCompletionAnnotation, ...] = ()
 
             content_block_index: Final = int(chunk_data.get("contentBlockIndex", 0))
             if "start" in chunk_data:
@@ -900,7 +935,12 @@ class AWSEventStreamDecoder:
                     thinking_blocks,
                 ) = self._handle_converse_start_event(start_obj, content_block_index)
             elif "delta" in chunk_data:
-                delta_obj: Final = ContentBlockDeltaEvent(**chunk_data["delta"])
+                if content_block_index != self._content_block_index:
+                    self._content_block_index = content_block_index
+                    self._content_block_start = self._streamed_content_length
+                delta_obj: Final = ContentBlockDeltaEvent(
+                    **chunk_data["delta"]  # pyright: ignore[reportUnknownArgumentType]  # untyped Bedrock stream JSON
+                )
                 (
                     text,
                     tool_use,
@@ -910,6 +950,7 @@ class AWSEventStreamDecoder:
                 ) = self._handle_converse_delta_event(delta_obj, content_block_index)
             elif "contentBlockIndex" in chunk_data:  # stop block, no 'start' or 'delta' object
                 tool_use = self._handle_converse_stop_event(content_block_index)
+                annotations = self._flush_content_block_annotations()
             elif "stopReason" in chunk_data:
                 finish_reason = map_finish_reason(chunk_data.get("stopReason", "stop"))
                 self._provider_reasoning_tokens = AmazonConverseConfig.thinking_tokens_from_additional_fields(
@@ -921,6 +962,8 @@ class AWSEventStreamDecoder:
                     thinking_ran=self._thinking_ran,
                     provider_reasoning_tokens=self._provider_reasoning_tokens,
                 )
+                if self._used_nova_grounding:
+                    usage.server_tool_use = ServerToolUse(web_search_requests=1)
             if thinking_blocks:
                 self._thinking_ran = True
             self._streamed_content_length += len(text)
@@ -943,6 +986,7 @@ class AWSEventStreamDecoder:
                             provider_specific_fields=(provider_specific_fields if provider_specific_fields else None),
                             thinking_blocks=thinking_blocks,
                             reasoning_content=reasoning_content,
+                            annotations=list(annotations) or None,
                         ),
                     )
                 ],
